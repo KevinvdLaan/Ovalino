@@ -2,7 +2,7 @@
 /**
  * Plugin Name: OV Trein Dienstregeling
  * Description: Toon treindienstregelingen voor ritten die minimaal één keer in Groningen of Drenthe stoppen, op basis van de NS IFF-dataset.
- * Version: 1.0.15
+ * Version: 1.3.7
  * Author: Kevin van der Laan
  * License: GPL-2.0-or-later
  */
@@ -12,7 +12,7 @@ if (!defined('ABSPATH')) {
 }
 
 class OV_Trein_Dienstregeling {
-	const VERSION = '1.0.15';
+	const VERSION = '1.3.7';
 	const OPTION_IMPORT_INFO = 'ovtd_import_info';
 	const OPTION_HIDDEN_DIRECTIONS = 'ovtd_hidden_directions';
 	const OPTION_HIDDEN_SCHEDULE_DIRECTIONS = 'ovtd_hidden_schedule_directions';
@@ -23,7 +23,7 @@ class OV_Trein_Dienstregeling {
 	const NONCE_SETTINGS = 'ovtd_save_settings';
 	const FRONTEND_STYLE = 'ovtd-frontend';
 	const FALLBACK_COLOR = '#861121';
-	const DIRECTION_SIGNATURE_VERSION = 7;
+	const DIRECTION_SIGNATURE_VERSION = 8;
 	const SERVICE_DAY_START_SECONDS = 18000;
 	const IMPORT_TIME_BUDGET = 18;
 	const IMPORT_TRIP_BATCH = 400;
@@ -52,6 +52,8 @@ class OV_Trein_Dienstregeling {
 		add_action('admin_menu', array(__CLASS__, 'admin_menu'));
 		add_action('admin_post_ovtd_upload', array(__CLASS__, 'handle_upload'));
 		add_action('wp_ajax_ovtd_import_step', array(__CLASS__, 'ajax_import_step'));
+		add_action('wp_ajax_ovtd_get_train_composition', array(__CLASS__, 'ajax_get_train_composition'));
+		add_action('wp_ajax_nopriv_ovtd_get_train_composition', array(__CLASS__, 'ajax_get_train_composition'));
 		add_action('admin_post_ovtd_save_settings', array(__CLASS__, 'save_settings'));
 		add_action('admin_post_ovtd_rebuild_meta', array(__CLASS__, 'handle_rebuild_meta'));
 		add_shortcode('ov_trein_dienstregeling', array(__CLASS__, 'render_shortcode_safely'));
@@ -188,10 +190,8 @@ class OV_Trein_Dienstregeling {
 		}
 
 		// Add line_code column to the directions table if it doesn't exist yet.
-		// This carries the regional-operator line number (e.g. "RSx") that IFF
-		// already delivers for Arriva/Blauwnet/etc, and which NS is expected
-		// to start delivering the same way from December. Once populated it
-		// is used in place of the generic train type in the direction label.
+		// The field contains the supplied line number or the train-series
+		// fallback used in labels and badges.
 		$table_directions = self::table('directions');
 		$columns_directions = $wpdb->get_results("DESCRIBE $table_directions");
 		$column_names_directions = wp_list_pluck($columns_directions, 'Field');
@@ -610,6 +610,54 @@ class OV_Trein_Dienstregeling {
 		}
 	}
 
+	public static function ajax_get_train_composition() {
+		$train_number = isset($_POST['train_number']) ? trim(sanitize_text_field(wp_unslash($_POST['train_number']))) : '';
+		$station_code = isset($_POST['station_code']) ? trim(sanitize_text_field(wp_unslash($_POST['station_code']))) : '';
+		$timestamp = isset($_POST['timestamp']) ? absint($_POST['timestamp']) : 0;
+		if (!preg_match('/^\d{1,8}$/', $train_number) || !preg_match('/^[A-Za-z0-9]{2,12}$/', $station_code) || $timestamp <= 0 || abs($timestamp - time()) > DAY_IN_SECONDS) {
+			wp_send_json_error(array('message' => 'Ongeldige trein- of stationgegevens.'), 400);
+		}
+		if (!class_exists('OV_Halte_Importer') || !is_callable(array('OV_Halte_Importer', 'enrich_train_departure_for_external_display'))) {
+			wp_send_json_error(array('message' => 'De NS Virtual Train-koppeling is niet beschikbaar.'), 503);
+		}
+
+		$item = array('popup_departure' => array(
+			'train_number' => $train_number,
+			'timestamp' => $timestamp,
+		));
+		$enriched = OV_Halte_Importer::enrich_train_departure_for_external_display($item, $station_code);
+		$units = isset($enriched['composition']) && is_array($enriched['composition']) ? $enriched['composition'] : array();
+		$composition = array();
+		foreach ($units as $unit) {
+			if (!is_array($unit)) {
+				continue;
+			}
+			$type = isset($unit['type']) ? trim((string) $unit['type']) : '';
+			$designation = isset($unit['designation']) ? trim((string) $unit['designation']) : '';
+			$number = isset($unit['number']) ? trim((string) $unit['number']) : '';
+			$composition[] = array(
+				'label' => trim(implode(' ', array_filter(array($type, $designation, $number)))),
+				'image_url' => !empty($unit['image_url']) ? esc_url_raw((string) $unit['image_url']) : '',
+			);
+		}
+		$train_details = isset($enriched['virtual_train_details']) && is_array($enriched['virtual_train_details'])
+			? $enriched['virtual_train_details']
+			: array();
+		$facilities = isset($train_details['facilities']) && is_array($train_details['facilities'])
+			? array_values(array_filter($train_details['facilities'], 'is_string'))
+			: array();
+		wp_send_json_success(array(
+			'train_type' => isset($enriched['train_type']) ? trim((string) $enriched['train_type']) : '',
+			'composition' => $composition,
+			'information' => array(
+				'crowd' => isset($train_details['crowd']) && is_scalar($train_details['crowd']) ? trim((string) $train_details['crowd']) : '',
+				'seats' => isset($train_details['seats']) && is_numeric($train_details['seats']) && (int) $train_details['seats'] >= 0 ? (int) $train_details['seats'] : null,
+				'bicycle_spaces' => isset($train_details['bicycle_spaces']) && is_numeric($train_details['bicycle_spaces']) && (int) $train_details['bicycle_spaces'] >= 0 ? (int) $train_details['bicycle_spaces'] : null,
+				'facilities' => $facilities,
+			),
+		));
+	}
+
 	private static function count_table($suffix) {
 		global $wpdb;
 		return (int) $wpdb->get_var('SELECT COUNT(*) FROM ' . self::table($suffix));
@@ -821,6 +869,7 @@ class OV_Trein_Dienstregeling {
 		$regional = array_flip(array_map(array(__CLASS__, 'normalize_station_code'), self::REGIONAL_STATION_CODES));
 		$table = self::table('stations');
 		$imported = 0;
+		$parsed_count = 0;
 		$handle = self::open_dat_file($file);
 
 		while (($line = fgets($handle)) !== false) {
@@ -828,6 +877,7 @@ class OV_Trein_Dienstregeling {
 			if (!$parsed) {
 				continue;
 			}
+			$parsed_count++;
 
 			$code = $parsed['station_code'];
 			$name = $parsed['station_name'];
@@ -852,12 +902,18 @@ class OV_Trein_Dienstregeling {
 				),
 				array('%s', '%s', '%d', '%d', '%d')
 			);
-			if ($result !== false) {
-				$imported++;
+			if ($result === false) {
+				$error = $wpdb->last_error !== '' ? $wpdb->last_error : 'onbekende databasefout';
+				fclose($handle);
+				throw new Exception('Station ' . $code . ' kon niet worden opgeslagen: ' . $error);
 			}
+			$imported++;
 		}
 		fclose($handle);
 
+		if ($parsed_count < 1) {
+			throw new Exception('Geen geldige stationrecords gevonden in stations.dat. Controleer de bestandsindeling en codering.');
+		}
 		return $imported;
 	}
 
@@ -876,6 +932,7 @@ class OV_Trein_Dienstregeling {
 
 	private static function parse_station_line($line) {
 		$line = self::normalize_dat_line($line);
+		$line = preg_replace('/^\xEF\xBB\xBF/', '', $line);
 		$line = rtrim($line, "\r\n");
 		if ($line === '' || $line[0] === '@') {
 			return null;
@@ -1458,6 +1515,7 @@ class OV_Trein_Dienstregeling {
 
 		$company_code = isset($trip['header']['company_code']) ? $trip['header']['company_code'] : '';
 		$line_code = isset($trip['header']['line_code']) ? $trip['header']['line_code'] : '';
+		$train_number = isset($trip['header']['train_number']) ? (string) $trip['header']['train_number'] : '';
 		$operator_name = isset(self::$companies[$company_code]) ? self::$companies[$company_code] : $company_code;
 		$transport_code = trim((string) $trip['transport_code']);
 		$train_type = isset(self::$trnsmodes[$transport_code]) ? self::$trnsmodes[$transport_code] : $transport_code;
@@ -1469,7 +1527,7 @@ class OV_Trein_Dienstregeling {
 			$operator_name,
 			$departure_code,
 			$destination_code,
-			isset($trip['header']['train_number']) ? $trip['header']['train_number'] : '',
+			$train_number,
 			$line_code
 		);
 		$direction_ref = $direction['direction_ref'];
@@ -1488,7 +1546,7 @@ class OV_Trein_Dienstregeling {
 				'journey_ref' => $trip['journey_ref'],
 				'direction_ref' => $direction_ref,
 				'company_code' => $company_code,
-				'train_number' => isset($trip['header']['train_number']) ? $trip['header']['train_number'] : '',
+				'train_number' => $train_number,
 				'line_code' => $line_code,
 				'transport_code' => $transport_code,
 				'footnote_ref' => $trip['footnote_ref'],
@@ -1531,6 +1589,7 @@ class OV_Trein_Dienstregeling {
 	}
 
 	private static function build_direction_metadata($train_type, $company_code, $operator_name, $departure_code, $destination_code, $train_number = '', $line_code = '') {
+		$line_code = strtoupper(trim((string) $line_code));
 		$departure_name = self::get_station_display_name($departure_code);
 		$destination_name = self::get_station_display_name($destination_code);
 		$series_key = self::series_key($company_code, $train_number, $line_code);
@@ -1553,14 +1612,8 @@ class OV_Trein_Dienstregeling {
 	/**
 	 * Build the human-readable direction label.
 	 *
-	 * When a line code is known (currently regional operators like Arriva
-	 * and Blauwnet via IFF; NS is expected to start delivering this the same
-	 * way from December) it replaces the generic train type word in the
-	 * text, e.g. "RSx richting Veendam - Arriva" instead of
-	 * "Sneltrein richting Veendam - Arriva". The round badge elsewhere in
-	 * the UI keeps showing the abbreviated train type code (Sto/Snl/IC) via
-	 * train_badge() regardless of this, since that is derived from
-	 * train_type directly and is untouched by the line code.
+	 * Only a supplied line code replaces the generic train type in labels and
+	 * badges; the train-series fallback is reserved for grouping and URLs.
 	 */
 	private static function format_direction_label($train_type, $line_code, $departure_name, $destination_name, $operator_name) {
 		$line_code = strtoupper(trim((string) $line_code));
@@ -1570,6 +1623,27 @@ class OV_Trein_Dienstregeling {
 
 	private static function direction_grouping_key($company_code, $series_key, $direction_bucket) {
 		return (string) $company_code . '|' . (string) $series_key . '|' . (string) $direction_bucket;
+	}
+
+	private static function effective_line_code($line_code, $train_number) {
+		$line_code = strtoupper(trim((string) $line_code));
+		if ($line_code !== '') {
+			return $line_code;
+		}
+
+		$digits = preg_replace('/\D/', '', (string) $train_number);
+		if ($digits === '') {
+			return '';
+		}
+
+		$number = (int) $digits;
+		if ($number >= 100) {
+			return (string) (((int) floor($number / 100)) * 100);
+		}
+		if ($number >= 10) {
+			return (string) (((int) floor($number / 10)) * 10);
+		}
+		return $number > 0 ? (string) $number : '';
 	}
 
 	private static function series_key($company_code, $train_number, $line_code = '') {
@@ -1624,13 +1698,16 @@ class OV_Trein_Dienstregeling {
 			'Den Haag Centraal' => 'Den Haag CS',
 			'Den Haag HS' => 'Den Haag HS',
 			'Den Haag Laan v NOI' => 'Den Haag LvNOI',
-			'Rotterdam Centraal' => 'Rdam CS',
-			'Amsterdam Centraal' => 'A dam CS',
-			'Amsterdam Zuid' => 'A dam Zuid',
+			'Rotterdam Centraal' => "R'dam CS",
+			'Amsterdam Centraal' => "A'dam CS",
+			'Amsterdam Zuid' => "A'dam Zuid",
 			'Schiphol Airport' => 'Schiphol',
 			'Utrecht Centraal' => 'Utrecht CS',
 			'Almere Centrum' => 'Almere C',
 			'Lelystad Centrum' => 'Lelystad C',
+			'Bad Bentheim' => 'B. Bentheim',
+			'Winschoten' => 'Winsch.',
+			'Groningen Europapark' => 'Gron. Europap.',
 		);
 
 		foreach ($parts as $index => $part) {
@@ -1839,6 +1916,7 @@ class OV_Trein_Dienstregeling {
 			$train_number = isset($sample['train_number']) ? (string) $sample['train_number'] : '';
 			$line_code = isset($sample['line_code']) ? (string) $sample['line_code'] : '';
 			$direction = self::build_direction_metadata($train_type, $company_code, $operator_name, $departure_code, $destination_code, $train_number, $line_code);
+			$line_code = $direction['line_code'];
 			$departure_names = self::select_significant_terminals($departure_counts);
 			$destination_names = self::select_significant_terminals($destination_counts);
 			if (empty($departure_names)) {
@@ -2011,9 +2089,231 @@ class OV_Trein_Dienstregeling {
 	}
 
 	/**
+	 * Load station-specific InfoPlus compositions for the departures about to be shown.
+	 */
+	private static function get_train_composition_map_for_departures(array $candidates, $station_code) {
+		global $wpdb;
+
+		$table = $wpdb->prefix . 'ovhi_train_compositions';
+		$table_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+		if ($table_exists !== $table) {
+			return array();
+		}
+
+		$groups = array();
+		foreach ($candidates as $candidate) {
+			$service_date = isset($candidate['service_date']) ? trim((string) $candidate['service_date']) : '';
+			$train_number = isset($candidate['row']['train_number'])
+				? self::normalize_train_number($candidate['row']['train_number'])
+				: '';
+			if ($service_date === '' || $train_number === '') {
+				continue;
+			}
+			if (!isset($groups[$service_date])) {
+				$groups[$service_date] = array();
+			}
+			$groups[$service_date][$train_number] = true;
+		}
+
+		$composition_map = array();
+		foreach ($groups as $service_date => $train_numbers) {
+			$train_numbers = array_keys($train_numbers);
+			$placeholders = implode(',', array_fill(0, count($train_numbers), '%s'));
+			$params = array_merge(
+				array($service_date, strtolower(trim((string) $station_code))),
+				$train_numbers
+			);
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT train_number, composition_json
+					FROM $table
+					WHERE service_date = %s AND station_code = %s
+						AND train_number IN ($placeholders)",
+					$params
+				),
+				ARRAY_A
+			);
+			if ($rows === null && !empty($wpdb->last_error)) {
+				error_log('OV Trein Dienstregeling: kon InfoPlus-treinsamenstelling niet ophalen: ' . $wpdb->last_error);
+				continue;
+			}
+			foreach ((array) $rows as $row) {
+				$train_number = self::normalize_train_number(isset($row['train_number']) ? $row['train_number'] : '');
+				$stored_data = isset($row['composition_json']) ? json_decode($row['composition_json'], true) : null;
+				if ($train_number === '' || !is_array($stored_data)) {
+					continue;
+				}
+
+				// Recent daemon versions save InfoPlus metadata beside the units.
+				// Continue to accept the original list-only JSON rows.
+				$is_snapshot = isset($stored_data['units']) && is_array($stored_data['units']);
+				$composition_map[$service_date . '|' . $train_number] = array(
+					'units' => $is_snapshot ? $stored_data['units'] : $stored_data,
+					'train_type' => $is_snapshot && !empty($stored_data['train_type']) ? trim((string) $stored_data['train_type']) : '',
+					'train_type_code' => $is_snapshot && !empty($stored_data['train_type_code']) ? trim((string) $stored_data['train_type_code']) : '',
+					'line_code' => $is_snapshot && !empty($stored_data['line_code']) ? trim((string) $stored_data['line_code']) : '',
+				);
+			}
+		}
+
+		return $composition_map;
+	}
+
+	/**
+	 * Load InfoPlus composition snapshots at each journey's next expected station.
+	 */
+	private static function get_train_presentation_map_for_schedule(array $journeys, $service_date, array $station_codes_by_journey) {
+		global $wpdb;
+
+		$table = $wpdb->prefix . 'ovhi_train_compositions';
+		$table_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+		if ($table_exists !== $table) {
+			return array();
+		}
+
+		$train_numbers = array();
+		foreach ($journeys as $journey) {
+			$train_number = isset($journey['train_number']) ? self::normalize_train_number($journey['train_number']) : '';
+			if ($train_number !== '') {
+				$train_numbers[$train_number] = true;
+			}
+		}
+		$train_numbers = array_keys($train_numbers);
+		if (empty($train_numbers) || trim((string) $service_date) === '') {
+			return array();
+		}
+
+		$journeys_by_train_number = array();
+		foreach ($journeys as $journey) {
+			$journey_ref = isset($journey['journey_ref']) ? trim((string) $journey['journey_ref']) : '';
+			$train_number = isset($journey['train_number']) ? self::normalize_train_number($journey['train_number']) : '';
+			if ($journey_ref === '' || $train_number === '' || empty($station_codes_by_journey[$journey_ref])) {
+				continue;
+			}
+			$journeys_by_train_number[$train_number][$journey_ref] = strtolower(trim((string) $station_codes_by_journey[$journey_ref]));
+		}
+		if (empty($journeys_by_train_number)) {
+			return array();
+		}
+		$train_numbers = array_keys($journeys_by_train_number);
+
+		$placeholders = implode(',', array_fill(0, count($train_numbers), '%s'));
+		$params = array_merge(array(trim((string) $service_date)), $train_numbers);
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT train_number, station_code, composition_json, updated_at
+				FROM $table
+				WHERE service_date = %s AND train_number IN ($placeholders)
+				ORDER BY updated_at DESC",
+				$params
+			),
+			ARRAY_A
+		);
+		if ($rows === null && !empty($wpdb->last_error)) {
+			error_log('OV Trein Dienstregeling: kon InfoPlus-treinpresentaties niet ophalen: ' . $wpdb->last_error);
+			return array();
+		}
+
+		$presentations = array();
+		foreach ((array) $rows as $row) {
+			$train_number = self::normalize_train_number(isset($row['train_number']) ? $row['train_number'] : '');
+			$station_code = isset($row['station_code']) ? strtolower(trim((string) $row['station_code'])) : '';
+			$stored_data = isset($row['composition_json']) ? json_decode($row['composition_json'], true) : null;
+			if ($train_number === '' || !isset($journeys_by_train_number[$train_number]) || !is_array($stored_data)) {
+				continue;
+			}
+
+			$is_snapshot = isset($stored_data['units']) && is_array($stored_data['units']);
+			foreach ($journeys_by_train_number[$train_number] as $journey_ref => $expected_station_code) {
+				if ($station_code !== $expected_station_code || isset($presentations[$journey_ref])) {
+					continue;
+				}
+				$presentations[$journey_ref] = array(
+					'units' => $is_snapshot ? $stored_data['units'] : $stored_data,
+					'train_type' => $is_snapshot && !empty($stored_data['train_type']) ? trim((string) $stored_data['train_type']) : '',
+					'train_type_code' => $is_snapshot && !empty($stored_data['train_type_code']) ? trim((string) $stored_data['train_type_code']) : '',
+					'station_code' => $station_code,
+				);
+			}
+		}
+
+		return $presentations;
+	}
+
+	private static function get_next_train_composition_point(array $journey, array $stops, array $times, array $realtime_delays, $service_date) {
+		$journey_ref = isset($journey['journey_ref']) ? (string) $journey['journey_ref'] : '';
+		$now_ts = (new DateTimeImmutable('now', wp_timezone()))->getTimestamp();
+		$last_valid_point = null;
+
+		foreach ($stops as $stop) {
+			$station_code = isset($stop['station_code']) ? trim((string) $stop['station_code']) : '';
+			$key = $journey_ref . '|' . $station_code;
+			$cell = isset($times[$key]) ? $times[$key] : array();
+			$arrival_time = isset($cell['arrival']) ? trim((string) $cell['arrival']) : '';
+			$departure_time = isset($cell['departure']) ? trim((string) $cell['departure']) : '';
+			if ($station_code === '' || ($arrival_time === '' && $departure_time === '')) {
+				continue;
+			}
+
+			$arrival_ts = $arrival_time !== '' ? self::time_str_to_seconds_timestamp($arrival_time, $service_date) : null;
+			$departure_ts = $departure_time !== '' ? self::time_str_to_seconds_timestamp($departure_time, $service_date) : null;
+			$delay_key = $journey_ref . '|' . strtolower($station_code);
+			$delay_info = isset($realtime_delays[$delay_key])
+				? $realtime_delays[$delay_key]
+				: self::get_delay_info_for_journey($realtime_delays, $journey_ref, $station_code);
+			$delay_info = self::filter_stale_delay_info($delay_info, $cell, $service_date);
+			$delay_seconds = $delay_info ? (int) $delay_info['delay_seconds'] : 0;
+
+			$reference_ts = $departure_ts !== null ? $departure_ts : $arrival_ts;
+			$offset_seconds = $delay_seconds;
+			if ($delay_info && !empty($delay_info['expected_time']) && $reference_ts !== null) {
+				try {
+					$expected_ts = (new DateTimeImmutable((string) $delay_info['expected_time'], wp_timezone()))->getTimestamp();
+					$offset_seconds = $expected_ts - $reference_ts;
+				} catch (Exception $exception) {
+					// Use the feed's delay when its expected-time value is malformed.
+				}
+			}
+			if ($arrival_ts !== null) {
+				$arrival_ts += $offset_seconds;
+			}
+			if ($departure_ts !== null) {
+				$departure_ts += $offset_seconds;
+			}
+
+			$has_event_cancellations = $delay_info && (
+				!empty($delay_info['arrival_cancelled']) ||
+				!empty($delay_info['departure_cancelled'])
+			);
+			$whole_stop_cancelled = $delay_info && !empty($delay_info['is_cancelled']) && !$has_event_cancellations;
+			$arrival_cancelled = $whole_stop_cancelled || ($delay_info && !empty($delay_info['arrival_cancelled']));
+			$departure_cancelled = $whole_stop_cancelled || ($delay_info && !empty($delay_info['departure_cancelled']));
+
+			$arrival_is_next = $arrival_ts !== null && $arrival_ts >= $now_ts && !$arrival_cancelled;
+			$departure_is_next = $departure_ts !== null && $departure_ts >= $now_ts && !$departure_cancelled;
+			if (!$arrival_is_next && !$departure_is_next) {
+				if ($departure_ts !== null && !$departure_cancelled) {
+					$last_valid_point = array('station_code' => $station_code, 'timestamp' => (int) $departure_ts);
+				} elseif ($arrival_ts !== null && !$arrival_cancelled) {
+					$last_valid_point = array('station_code' => $station_code, 'timestamp' => (int) $arrival_ts);
+				}
+				continue;
+			}
+
+			$timestamp = $departure_is_next ? $departure_ts : $arrival_ts;
+			return array(
+				'station_code' => $station_code,
+				'timestamp' => (int) $timestamp,
+			);
+		}
+
+		return $last_valid_point !== null ? $last_valid_point : array('station_code' => '', 'timestamp' => 0);
+	}
+
+	/**
 	 * Eerstvolgende treinvertrekken op een station (voor koppeling met OV Halte Importer).
 	 *
-	 * @return array<int, array{public_code:string,colour:string,text_colour:string,destination:string,departures:array,schedule_url:string}>
+	 * @return array<int, array{public_code:string,colour:string,text_colour:string,destination:string,departures:array,schedule_url:string,composition:array}>
 	 */
 	public static function find_next_departures_at_station($station_code, $limit = 2, $schedule_base_url = '') {
 		global $wpdb;
@@ -2037,42 +2337,54 @@ class OV_Trein_Dienstregeling {
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				'
-				SELECT j.journey_ref, j.train_number, j.direction_ref, j.footnote_ref, js.departure_seconds, js.arrival_seconds, js.stop_order, js.departure_platform, js.platform, js.arrival_platform, jm.max_stop_order,
+				SELECT j.journey_ref, j.train_number, j.direction_ref, j.footnote_ref, js.departure_seconds, js.arrival_seconds, js.stop_order, js.departure_platform, js.platform, js.arrival_platform,
 					d.train_type, d.line_code, d.destination_name, d.label
 				FROM ' . self::table('journey_stops') . ' js
 				INNER JOIN ' . self::table('journeys') . ' j ON j.journey_ref = js.journey_ref
-				INNER JOIN (
-					SELECT journey_ref, MAX(stop_order) AS max_stop_order
-					FROM ' . self::table('journey_stops') . '
-					GROUP BY journey_ref
-				) jm ON jm.journey_ref = js.journey_ref
 				LEFT JOIN ' . self::table('directions') . ' d ON d.direction_ref = j.direction_ref
 				WHERE js.station_code = %s
+					AND EXISTS (
+						SELECT 1
+						FROM ' . self::table('journey_stops') . ' next_js
+						WHERE next_js.journey_ref = js.journey_ref
+							AND next_js.stop_order > js.stop_order
+					)
 				',
 				$station_code
 			),
 			ARRAY_A
 		);
-		if (empty($rows)) {
-			return array();
-		}
+		$rows = (array) $rows;
 
 		$footnotes_cache = array();
-		$candidates = array();
+		$footnote_refs = array();
 		foreach ($rows as $row) {
-			if (isset($row['stop_order'], $row['max_stop_order']) && (int) $row['stop_order'] >= (int) $row['max_stop_order']) {
-				continue;
-			}
-
-			$footnote_ref = isset($row['footnote_ref']) ? (string) $row['footnote_ref'] : '';
+			$footnote_ref = isset($row['footnote_ref']) ? trim((string) $row['footnote_ref']) : '';
 			if ($footnote_ref !== '') {
-				if (!isset($footnotes_cache[$footnote_ref])) {
-					$footnotes_cache[$footnote_ref] = $wpdb->get_row(
-						$wpdb->prepare('SELECT * FROM ' . self::table('footnotes') . ' WHERE footnote_ref = %s', $footnote_ref),
-						ARRAY_A
-					);
+				$footnote_refs[$footnote_ref] = true;
+			}
+		}
+		if (!empty($footnote_refs)) {
+			$footnote_refs = array_keys($footnote_refs);
+			$placeholders = implode(',', array_fill(0, count($footnote_refs), '%s'));
+			$footnote_rows = $wpdb->get_results(
+				$wpdb->prepare(
+					'SELECT * FROM ' . self::table('footnotes') . ' WHERE footnote_ref IN (' . $placeholders . ')',
+					$footnote_refs
+				),
+				ARRAY_A
+			);
+			foreach ((array) $footnote_rows as $footnote_row) {
+				$footnote_ref = isset($footnote_row['footnote_ref']) ? trim((string) $footnote_row['footnote_ref']) : '';
+				if ($footnote_ref !== '') {
+					$footnotes_cache[$footnote_ref] = $footnote_row;
 				}
 			}
+		}
+
+		$candidates = array();
+		foreach ($rows as $row) {
+			$footnote_ref = isset($row['footnote_ref']) ? trim((string) $row['footnote_ref']) : '';
 
 			$departure_seconds = (int) $row['departure_seconds'];
 			if ($departure_seconds < 0) {
@@ -2092,7 +2404,7 @@ class OV_Trein_Dienstregeling {
 			$end = new DateTimeImmutable($to_date . ' 00:00:00', $window['timezone']);
 			while ($date <= $end) {
 				$service_date = $date->format('Y-m-d');
-				$footnote = $footnote_ref !== '' ? $footnotes_cache[$footnote_ref] : null;
+				$footnote = $footnote_ref !== '' && isset($footnotes_cache[$footnote_ref]) ? $footnotes_cache[$footnote_ref] : null;
 				if ($footnote_ref === '' || ($footnote && self::footnote_matches_date($footnote, $service_date, $dataset_from))) {
 					$candidate = $date->modify('+' . $departure_seconds . ' seconds');
 					if ($departure_seconds < 5 * HOUR_IN_SECONDS) {
@@ -2110,13 +2422,20 @@ class OV_Trein_Dienstregeling {
 			}
 		}
 
-		if (empty($candidates)) {
-			return array();
-		}
-
 		// Fetch realtime delays for candidate train journeys at this station
 		$lookup_journey_refs = array();
 		$scheduled_refs_by_lookup = array();
+		$replacement_refs_by_lookup = array();
+		$scheduled_number_counts = array();
+		$scheduled_numbers = array();
+		foreach ($candidates as $candidate) {
+			$row = isset($candidate['row']) ? $candidate['row'] : array();
+			$train_number = self::normalize_train_number(isset($row['train_number']) ? $row['train_number'] : '');
+			if ($train_number !== '') {
+				$scheduled_numbers[$train_number] = true;
+				$scheduled_number_counts[$train_number] = isset($scheduled_number_counts[$train_number]) ? $scheduled_number_counts[$train_number] + 1 : 1;
+			}
+		}
 		foreach ($candidates as $candidate) {
 			$row = isset($candidate['row']) ? $candidate['row'] : array();
 			$scheduled_ref = isset($row['journey_ref']) ? trim((string) $row['journey_ref']) : '';
@@ -2134,6 +2453,18 @@ class OV_Trein_Dienstregeling {
 				}
 				$scheduled_refs_by_lookup[$ref][] = $scheduled_ref;
 			}
+			$train_number = self::normalize_train_number(isset($row['train_number']) ? $row['train_number'] : '');
+			if ($train_number === '' || $scheduled_number_counts[$train_number] !== 1) {
+				continue;
+			}
+			foreach (self::get_replacement_train_number_variants($train_number) as $replacement_number) {
+				if (isset($scheduled_numbers[$replacement_number])) {
+					continue;
+				}
+				$lookup_journey_refs[] = $replacement_number;
+				$scheduled_refs_by_lookup[$replacement_number][] = $scheduled_ref;
+				$replacement_refs_by_lookup[$replacement_number][$scheduled_ref] = true;
+			}
 		}
 		$lookup_journey_refs = array_values(array_unique($lookup_journey_refs));
 		$delays = array();
@@ -2141,26 +2472,75 @@ class OV_Trein_Dienstregeling {
 
 		// Check if table exists before querying
 		if (!empty($lookup_journey_refs) && (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $realtime_table))) {
+			$realtime_columns = $wpdb->get_col("DESCRIBE $realtime_table", 0);
+			$has_event_columns = in_array('arrival_cancelled', (array) $realtime_columns, true) && in_array('departure_cancelled', (array) $realtime_columns, true);
+			$event_select = $has_event_columns ? 'arrival_cancelled, departure_cancelled' : 'NULL AS arrival_cancelled, NULL AS departure_cancelled';
 			$j_placeholders = implode(',', array_fill(0, count($lookup_journey_refs), '%s'));
+			$station_ref_codes = array_values(array_unique(array(
+				$station_code,
+				strtoupper($station_code),
+				'NL:Q:' . strtoupper($station_code),
+			)));
+			$s_placeholders = implode(',', array_fill(0, count($station_ref_codes), '%s'));
 			$two_hours_ago = gmdate('Y-m-d H:i:s', time() - (2 * HOUR_IN_SECONDS));
-			$params_query = array_merge($lookup_journey_refs, array(strtolower($station_code), $two_hours_ago));
+			$params_query = array_merge($lookup_journey_refs, $station_ref_codes, array($two_hours_ago));
 			$delay_rows = $wpdb->get_results(
 				$wpdb->prepare(
-					"SELECT journey_ref, stop_code, delay_seconds, is_cancelled, planned_platform, actual_platform, platform_changed FROM $realtime_table WHERE journey_ref IN ($j_placeholders) AND stop_code = %s AND updated_at >= %s",
+					"SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, is_extra_train, change_type, planned_platform, actual_platform, platform_changed, $event_select FROM $realtime_table WHERE journey_ref IN ($j_placeholders) AND stop_code IN ($s_placeholders) AND updated_at >= %s",
 					$params_query
 				),
 				ARRAY_A
 			);
 			if (!empty($delay_rows)) {
 				foreach ($delay_rows as $d_row) {
-					$matched_refs = isset($scheduled_refs_by_lookup[$d_row['journey_ref']]) ? $scheduled_refs_by_lookup[$d_row['journey_ref']] : array($d_row['journey_ref']);
+					$d_row = self::sanitize_realtime_station_cancellation($d_row);
+					$source_ref = trim((string) $d_row['journey_ref']);
+					$is_replacement = isset($replacement_refs_by_lookup[$source_ref]);
+					if ($is_replacement) {
+						continue;
+					}
+					$matched_refs = isset($scheduled_refs_by_lookup[$source_ref]) ? array_values(array_unique($scheduled_refs_by_lookup[$source_ref])) : array($source_ref);
+					if (count($matched_refs) > 1) {
+						$matched_refs = in_array($source_ref, $matched_refs, true) ? array($source_ref) : array();
+					}
 					$st_clean = strtolower(trim((string) $d_row['stop_code']));
 					foreach ($matched_refs as $matched_ref) {
-						$delays[$matched_ref . '|' . $st_clean] = $d_row;
+						$scheduled_candidate = null;
+						foreach ($candidates as $candidate) {
+							if ((string) $candidate['row']['journey_ref'] === (string) $matched_ref) {
+								$scheduled_candidate = $candidate;
+								break;
+							}
+						}
+						if ($is_replacement && $scheduled_candidate !== null && !empty($d_row['service_date']) && (string) $d_row['service_date'] !== (string) $scheduled_candidate['service_date']) {
+							continue;
+						}
+						$delay_row = $d_row;
+						if ($delay_row['arrival_cancelled'] === null && $delay_row['departure_cancelled'] === null) {
+							if ((int) $delay_row['change_type'] === 32) {
+								$delay_row['arrival_cancelled'] = 0;
+								$delay_row['departure_cancelled'] = 1;
+							} elseif ((int) $delay_row['change_type'] === 39) {
+								$delay_row['arrival_cancelled'] = 1;
+								$delay_row['departure_cancelled'] = 0;
+							}
+						}
+						$delay_row['is_replacement'] = $is_replacement;
+						$key = $matched_ref . '|' . $st_clean;
+						if (!isset($delays[$key]) || $is_replacement) {
+							$delays[$key] = $delay_row;
+						}
+						$stop_code_variants = array($st_clean);
 						if (preg_match('/^nl:q:(\d+)$/i', $st_clean, $m)) {
-							$delays[$matched_ref . '|' . $m[1]] = $d_row;
-						} else {
-							$delays[$matched_ref . '|nl:q:' . $st_clean] = $d_row;
+							$stop_code_variants[] = $m[1];
+						} elseif (preg_match('/^\d+$/', $st_clean)) {
+							$stop_code_variants[] = 'nl:q:' . $st_clean;
+						}
+						foreach (array_unique($stop_code_variants) as $stop_code_variant) {
+							$variant_key = $matched_ref . '|' . $stop_code_variant;
+							if (!isset($delays[$variant_key]) || $is_replacement) {
+								$delays[$variant_key] = $delay_row;
+							}
 						}
 					}
 				}
@@ -2173,12 +2553,20 @@ class OV_Trein_Dienstregeling {
 			$j_ref = (string) $candidate['row']['journey_ref'];
 			$delay_info = self::get_delay_info_for_journey($delays, $j_ref, $station_code);
 			$delay_seconds = $delay_info ? (int) $delay_info['delay_seconds'] : 0;
-			$is_cancelled  = $delay_info ? (bool) $delay_info['is_cancelled'] : false;
+			$is_cancelled  = $delay_info ? (!empty($delay_info['is_cancelled']) || !empty($delay_info['departure_cancelled'])) : false;
 
 			$scheduled_time = $candidate['time'];
-			$actual_time = $delay_seconds > 0
-				? $scheduled_time->modify('+' . $delay_seconds . ' seconds')
-				: $scheduled_time;
+			$actual_time = $scheduled_time;
+			if ($delay_info && !empty($delay_info['is_replacement']) && !empty($delay_info['expected_time'])) {
+				try {
+					$actual_time = new DateTimeImmutable((string) $delay_info['expected_time'], wp_timezone());
+					$scheduled_time = $actual_time->modify(($delay_seconds < 0 ? '+' : '-') . abs($delay_seconds) . ' seconds');
+				} catch (Exception $e) {
+					$actual_time = $scheduled_time->modify('+' . max(0, $delay_seconds) . ' seconds');
+				}
+			} elseif ($delay_seconds > 0) {
+				$actual_time = $scheduled_time->modify('+' . $delay_seconds . ' seconds');
+			}
 
 			// If cancelled, remove 5 minutes (300 seconds) after original scheduled time
 			if ($is_cancelled && time() >= ($scheduled_time->getTimestamp() + 300)) {
@@ -2199,11 +2587,13 @@ class OV_Trein_Dienstregeling {
 
 		// Fetch realtime extra / replacement trains (e.g. 300-series prefix) from wp_ovhi_realtime_delays
 		if ((bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $realtime_table))) {
+			$extra_columns = $wpdb->get_col("DESCRIBE $realtime_table", 0);
+			$extra_departure_cancel_select = in_array('departure_cancelled', (array) $extra_columns, true) ? 'departure_cancelled' : 'NULL AS departure_cancelled';
 			$two_hours_ago = gmdate('Y-m-d H:i:s', time() - (2 * HOUR_IN_SECONDS));
 			$st_code_lower = strtolower($station_code);
 			$extra_rows = $wpdb->get_results(
 				$wpdb->prepare(
-					"SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, is_extra_train, planned_platform, actual_platform, platform_changed, updated_at FROM $realtime_table WHERE (stop_code = %s OR stop_code = %s) AND updated_at >= %s",
+					"SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, is_extra_train, change_type, planned_platform, actual_platform, platform_changed, updated_at, $extra_departure_cancel_select FROM $realtime_table WHERE (stop_code = %s OR stop_code = %s) AND updated_at >= %s AND expected_time IS NOT NULL AND expected_time <> ''",
 					$st_code_lower,
 					'NL:Q:' . strtoupper($st_code_lower),
 					$two_hours_ago
@@ -2214,15 +2604,32 @@ class OV_Trein_Dienstregeling {
 			if (!empty($extra_rows)) {
 				foreach ($extra_rows as $erow) {
 					$jref = trim((string) $erow['journey_ref']);
+					$is_extra = self::is_realtime_extra_train_row($erow);
 					$base_num = self::extract_base_train_number($jref);
-					if (!empty($erow['is_extra_train']) && $base_num !== null && $base_num !== $jref) {
+					if ($base_num === null) {
+						foreach (self::get_realtime_journey_ref_variants($jref) as $ref_variant) {
+							$base_num = self::extract_base_train_number($ref_variant);
+							if ($base_num !== null) {
+								break;
+							}
+						}
+					}
+					if (!empty($is_extra) && $base_num !== null && $base_num !== $jref) {
+						$service_date = isset($erow['service_date']) ? trim((string) $erow['service_date']) : '';
+						if ($service_date !== '' && $service_date !== $window['start_date'] && $service_date !== $window['end_date']) {
+							continue;
+						}
 						$base_info = $wpdb->get_row(
 							$wpdb->prepare(
-								'SELECT j.direction_ref, d.train_type, d.line_code, d.destination_name FROM ' . self::table('journeys') . ' j LEFT JOIN ' . self::table('directions') . ' d ON d.direction_ref = j.direction_ref WHERE j.train_number = %s LIMIT 1',
-								$base_num
+								'SELECT j.direction_ref, d.train_type, d.line_code, d.destination_name FROM ' . self::table('journeys') . ' j LEFT JOIN ' . self::table('directions') . ' d ON d.direction_ref = j.direction_ref WHERE j.train_number = %s OR TRIM(LEADING \'0\' FROM j.train_number) = %s LIMIT 1',
+								ltrim((string) $base_num, '0'),
+								ltrim((string) $base_num, '0')
 							),
 							ARRAY_A
 						);
+						if (!$base_info) {
+							continue;
+						}
 
 						$train_type = !empty($base_info['train_type']) ? $base_info['train_type'] : 'Intercity';
 						$line_code = !empty($base_info['line_code']) ? strtoupper(trim($base_info['line_code'])) : '';
@@ -2239,24 +2646,28 @@ class OV_Trein_Dienstregeling {
 						} else {
 							$ts = time();
 						}
-						$is_canc = !empty($erow['is_cancelled']);
+						if ($ts < $window['start']->getTimestamp() || $ts >= $window['end']->getTimestamp()) {
+							continue;
+						}
+						$is_canc = !empty($erow['is_cancelled']) || !empty($erow['departure_cancelled']);
 						$cutoff_sec = $is_canc ? 300 : 60;
 
 						if ($ts && time() < ($ts + $cutoff_sec)) {
 							$delay_sec = (int) $erow['delay_seconds'];
-							$dest_display = $dest_name !== '' ? trim(($line_code !== '' ? $line_code . ' ' : '') . 'richting ' . $dest_name) : 'Trein';
-							$dest_display .= ' <span class="ov-extra-train-badge" style="background-color: #003082; color: #ffffff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; margin-left: 6px; display: inline-block;">Extra trein</span>';
-
 							$dt = (new DateTimeImmutable('@' . $ts))->setTimezone(wp_timezone());
+							$scheduled_dt = $dt->modify(($delay_sec < 0 ? '+' : '-') . abs($delay_sec) . ' seconds');
+							$dest_display = $dest_name !== '' ? trim(($line_code !== '' ? $line_code . ' ' : '') . 'richting ' . $dest_name) : 'Trein';
+							$dest_display .= ' <span class="ov-extra-train-badge" style="background-color: #003082; color: #ffffff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; margin-left: 6px; display: inline-block;">Extra trein ' . esc_html($jref) . '</span>';
 
 							$processed_candidates[] = array(
 								'sort_ts' => $ts,
-								'scheduled_time' => $dt,
+								'scheduled_time' => $scheduled_dt,
 								'actual_time' => $dt,
 								'delay_seconds' => $delay_sec,
 								'is_cancelled' => $is_canc,
 								'row' => array(
 									'journey_ref' => $jref,
+									'train_number' => $jref,
 									'train_type' => $train_type,
 									'line_code' => $line_code,
 									'destination_name' => $dest_name,
@@ -2267,12 +2678,136 @@ class OV_Trein_Dienstregeling {
 									'actual_platform' => !empty($erow['actual_platform']) ? $erow['actual_platform'] : '',
 									'platform_changed' => !empty($erow['platform_changed']),
 								),
-								'service_date' => date('Y-m-d', $ts),
+								'service_date' => $service_date !== '' ? $service_date : $window['start_date'],
 								'delay_info' => $erow,
 							);
 						}
 					}
 				}
+			}
+		}
+
+		// Een ad-hoc stop heeft geen rij in de geplande journey_stops-tabel.
+		// Voeg zulke actuele meldingen toe op basis van de treinreferentie en de
+		// feitelijke stoptijd, maar alleen als de match met een geplande rit eenduidig is.
+		if ((bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $realtime_table))) {
+			$station_ref_codes = array_values(array_unique(array(
+				$station_code,
+				strtoupper($station_code),
+				'NL:Q:' . strtoupper($station_code),
+			)));
+			$station_placeholders = implode(',', array_fill(0, count($station_ref_codes), '%s'));
+			$live_rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, is_extra_train, change_type, updated_at FROM $realtime_table WHERE stop_code IN ($station_placeholders) AND updated_at >= %s AND expected_time IS NOT NULL",
+					...array_merge($station_ref_codes, array(gmdate('Y-m-d H:i:s', time() - (2 * HOUR_IN_SECONDS))))
+				),
+				ARRAY_A
+			);
+			$added_seen = array();
+			foreach ((array) $live_rows as $live_row) {
+				if (!empty($live_row['is_cancelled']) || self::is_realtime_extra_train_row($live_row)) {
+					continue;
+				}
+				$live_service_date = trim((string) $live_row['service_date']);
+				if ($live_service_date !== '' && $live_service_date !== $window['start_date'] && $live_service_date !== $window['end_date']) {
+					continue;
+				}
+				try {
+					$expected_time = new DateTimeImmutable((string) $live_row['expected_time'], wp_timezone());
+				} catch (Exception $e) {
+					continue;
+				}
+				if ($expected_time < $window['start'] || $expected_time >= $window['end']) {
+					continue;
+				}
+
+				$live_ref = trim((string) $live_row['journey_ref']);
+				$train_number = '';
+				foreach (self::get_realtime_journey_ref_variants($live_ref) as $ref_variant) {
+					if (preg_match('/^\d+$/', $ref_variant)) {
+						$train_number = ltrim($ref_variant, '0');
+						break;
+					}
+				}
+				if ($train_number === '') {
+					continue;
+				}
+
+				$base_train_number = self::extract_base_train_number($train_number);
+				if ($base_train_number !== null) {
+					$train_number = $base_train_number;
+				}
+
+				$base_journeys = $wpdb->get_results(
+					$wpdb->prepare(
+						'SELECT j.journey_ref, j.train_number, j.footnote_ref, d.direction_ref, d.train_type, d.line_code, d.destination_name FROM ' . self::table('journeys') . ' j INNER JOIN ' . self::table('directions') . ' d ON d.direction_ref = j.direction_ref WHERE j.train_number = %s',
+						$train_number
+					),
+					ARRAY_A
+				);
+				$matching_journeys = array();
+				foreach ((array) $base_journeys as $base_journey) {
+					$footnote_ref = trim((string) $base_journey['footnote_ref']);
+					if ($footnote_ref !== '') {
+						if (!isset($footnotes_cache[$footnote_ref])) {
+							$footnotes_cache[$footnote_ref] = $wpdb->get_row(
+								$wpdb->prepare('SELECT * FROM ' . self::table('footnotes') . ' WHERE footnote_ref = %s', $footnote_ref),
+								ARRAY_A
+							);
+						}
+						$footnote = isset($footnotes_cache[$footnote_ref]) ? $footnotes_cache[$footnote_ref] : null;
+						if ($footnote && !self::footnote_matches_date($footnote, $live_service_date !== '' ? $live_service_date : $window['start_date'], $dataset_from)) {
+							continue;
+						}
+					}
+					$scheduled_stop = $wpdb->get_var(
+						$wpdb->prepare(
+							'SELECT 1 FROM ' . self::table('journey_stops') . ' WHERE journey_ref = %s AND LOWER(station_code) = %s LIMIT 1',
+							$base_journey['journey_ref'],
+							strtolower($station_code)
+						)
+					);
+					if (!$scheduled_stop) {
+						$matching_journeys[] = $base_journey;
+					}
+				}
+				$direction_refs = array_values(array_unique(array_map('strval', wp_list_pluck($matching_journeys, 'direction_ref'))));
+				if (count($direction_refs) !== 1 || empty($matching_journeys)) {
+					continue;
+				}
+				$base_journey = reset($matching_journeys);
+				$added_key = $base_journey['journey_ref'] . '|' . $expected_time->getTimestamp();
+				if (isset($added_seen[$added_key])) {
+					continue;
+				}
+				$added_seen[$added_key] = true;
+
+				$delay_seconds = (int) $live_row['delay_seconds'];
+				$scheduled_time = $expected_time->modify(($delay_seconds < 0 ? '' : '-') . abs($delay_seconds) . ' seconds');
+				$cancelled = !empty($live_row['is_cancelled']);
+				if (self::calculate_visibility_cutoff($scheduled_time->getTimestamp(), $delay_seconds) < time()) {
+					continue;
+				}
+				$items_candidate = array(
+					'sort_ts' => $expected_time->getTimestamp(),
+					'scheduled_time' => $scheduled_time,
+					'actual_time' => $expected_time,
+					'delay_seconds' => $delay_seconds,
+					'is_cancelled' => $cancelled,
+					'row' => array(
+						'journey_ref' => $base_journey['journey_ref'],
+						'train_number' => $base_journey['train_number'],
+						'direction_ref' => $base_journey['direction_ref'],
+						'train_type' => $base_journey['train_type'],
+						'line_code' => $base_journey['line_code'],
+						'destination_name' => $base_journey['destination_name'],
+						'is_realtime_added_stop' => true,
+					),
+					'service_date' => $live_service_date !== '' ? $live_service_date : $window['start_date'],
+					'delay_info' => $live_row,
+				);
+				$processed_candidates[] = $items_candidate;
 			}
 		}
 
@@ -2282,16 +2817,23 @@ class OV_Trein_Dienstregeling {
 		});
 
 		$hidden_completely = self::get_hidden_directions();
+		$visible_candidates = array();
+		foreach ($processed_candidates as $candidate) {
+			$direction_ref = isset($candidate['row']['direction_ref']) ? trim((string) $candidate['row']['direction_ref']) : '';
+			if ($direction_ref !== '' && in_array($direction_ref, $hidden_completely, true)) {
+				continue;
+			}
+			$visible_candidates[] = $candidate;
+			if (count($visible_candidates) >= $limit) {
+				break;
+			}
+		}
+		$composition_map = self::get_train_composition_map_for_departures($visible_candidates, $station_code);
 		$items = array();
-		foreach ($processed_candidates as $cand) {
+		foreach ($visible_candidates as $cand) {
 			$row = $cand['row'];
 			$delay_info = isset($cand['delay_info']) ? $cand['delay_info'] : null;
 
-			// Volledig verborgen richtingen overslaan (niet tonen op halteborden).
-			$dir_ref = isset($row['direction_ref']) ? trim((string) $row['direction_ref']) : '';
-			if ($dir_ref !== '' && in_array($dir_ref, $hidden_completely, true)) {
-				continue;
-			}
 			$is_extra = !empty($row['is_extra_train']);
 			$train_type = !empty($row['train_type']) ? (string) $row['train_type'] : 'Trein';
 			$line_code = !empty($row['line_code']) ? strtoupper(trim((string) $row['line_code'])) : '';
@@ -2335,21 +2877,52 @@ class OV_Trein_Dienstregeling {
 			}
 
 			$dest_text = !empty($row['dest_display']) ? $row['dest_display'] : ($destination_name !== '' ? trim(($line_code !== '' ? $line_code . ' ' : '') . 'richting ' . $destination_name) : 'Trein');
+			if (!empty($row['is_realtime_added_stop'])) {
+				$dest_text .= ' <span class="ov-extra-train-badge" style="background-color: #003082; color: #ffffff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; margin-left: 6px; display: inline-block;">Extra stop</span>';
+			}
 			$bg_color = $is_extra ? '#003082' : self::FALLBACK_COLOR;
+			$train_number = isset($row['train_number']) ? self::normalize_train_number($row['train_number']) : '';
+			$service_date = isset($cand['service_date']) ? (string) $cand['service_date'] : '';
+			$composition_key = $service_date . '|' . $train_number;
+			$infoplus_presentation = isset($composition_map[$composition_key]) ? $composition_map[$composition_key] : array();
+			if (!empty($infoplus_presentation['line_code'])) {
+				$line_code = strtoupper(trim((string) $infoplus_presentation['line_code']));
+			} elseif (!empty($infoplus_presentation['train_type'])) {
+				$train_type = (string) $infoplus_presentation['train_type'];
+			}
 
+			$schedule_url = self::build_schedule_url_for_direction(
+				isset($row['direction_ref']) ? (string) $row['direction_ref'] : '',
+				$cand['service_date'],
+				$schedule_base_url
+			);
 			$items[] = array(
-				'public_code' => self::train_badge($train_type),
+				'public_code' => self::get_line_badge($train_type, $line_code),
 				'colour' => $bg_color,
 				'text_colour' => '#ffffff',
 				'destination' => $dest_text,
 				'departures' => array($time_str),
 				'platform' => $current_platform,
 				'platform_changed' => $platform_changed,
-				'schedule_url' => self::build_schedule_url_for_direction(
-					isset($row['direction_ref']) ? (string) $row['direction_ref'] : '',
-					$cand['service_date'],
-					$schedule_base_url
+				'composition' => isset($infoplus_presentation['units']) && is_array($infoplus_presentation['units']) ? $infoplus_presentation['units'] : array(),
+				'train_type' => isset($infoplus_presentation['train_type']) ? (string) $infoplus_presentation['train_type'] : '',
+				'train_type_code' => isset($infoplus_presentation['train_type_code']) ? (string) $infoplus_presentation['train_type_code'] : '',
+				'line_code' => $line_code,
+				'popup_departure' => array(
+					'line' => self::get_line_badge($train_type, $line_code),
+					'destination' => $destination_name,
+					'time' => $cand['scheduled_time']->format('H:i'),
+					'delay_seconds' => (int) $cand['delay_seconds'],
+					'is_cancelled' => !empty($cand['is_cancelled']),
+					'is_extra_train' => $is_extra,
+					'is_realtime_added_stop' => !empty($row['is_realtime_added_stop']),
+					'train_number' => isset($row['train_number']) ? (string) $row['train_number'] : '',
+					'lineRef' => isset($row['direction_ref']) ? (string) $row['direction_ref'] : '',
+					'direction' => isset($row['direction_ref']) ? (string) $row['direction_ref'] : '',
+					'timestamp' => (int) $cand['sort_ts'],
+					'schedule_url' => $schedule_url,
 				),
+				'schedule_url' => $schedule_url,
 			);
 			if (count($items) >= $limit) {
 				break;
@@ -2374,9 +2947,18 @@ class OV_Trein_Dienstregeling {
 		if ($base_url === '') {
 			$base_url = home_url('/treindienstregeling/');
 		}
+		global $wpdb;
+		$direction = $wpdb->get_row(
+			$wpdb->prepare('SELECT * FROM ' . self::table('directions') . ' WHERE direction_ref = %s', $direction_ref),
+			ARRAY_A
+		);
+		if (!$direction) {
+			return '';
+		}
 		return add_query_arg(
 			array(
-				'ovtd_direction' => $direction_ref,
+				'ovtd_line' => self::line_ref($direction),
+				'ovtd_direction' => (string) $direction['direction_bucket'],
 				'ovtd_variant' => $service_date,
 			),
 			$base_url
@@ -2486,6 +3068,147 @@ class OV_Trein_Dienstregeling {
 		);
 	}
 
+	private static function direction_line_code(array $direction) {
+		$line_code = self::effective_line_code(
+			isset($direction['line_code']) ? $direction['line_code'] : '',
+			''
+		);
+		if ($line_code === '' && !empty($direction['series_key'])) {
+			$parts = explode('|', (string) $direction['series_key']);
+			$line_code = trim((string) end($parts));
+		}
+		return $line_code;
+	}
+
+	private static function line_ref(array $direction) {
+		$series_parts = explode('|', (string) $direction['series_key']);
+		$series_type = isset($series_parts[1]) ? (string) $series_parts[1] : '';
+		$series_code = trim((string) end($series_parts));
+		$explicit_line_code = strtoupper(trim((string) $direction['line_code']));
+		if ($series_type === 'L' || ($series_type === '' && $explicit_line_code !== '')) {
+			$line_slug = strtoupper(sanitize_title(remove_accents($explicit_line_code !== '' ? $explicit_line_code : $series_code)));
+		} else {
+			$line_slug = '';
+		}
+		if ($line_slug !== '') {
+			return 'NL-' . $line_slug;
+		}
+
+		$operator = !empty($direction['operator_name']) ? $direction['operator_name'] : $direction['operator_code'];
+		$operator_slug = strtoupper(sanitize_title(remove_accents((string) $operator)));
+		$line_slug = strtoupper(sanitize_title(remove_accents($series_code)));
+		if ($line_slug === '') {
+			$line_slug = 'TREIN-' . strtoupper(substr(md5((string) $direction['operator_code'] . '|' . (string) $direction['series_key']), 0, 8));
+		}
+		return 'NL-' . ($operator_slug !== '' ? $operator_slug : strtoupper(sanitize_title((string) $direction['operator_code']))) . '-' . $line_slug;
+	}
+
+	private static function legacy_line_ref(array $direction) {
+		$operator = !empty($direction['operator_name']) ? $direction['operator_name'] : $direction['operator_code'];
+		$operator_slug = strtoupper(sanitize_title(remove_accents((string) $operator)));
+		$line_slug = strtoupper(sanitize_title(remove_accents(self::direction_line_code($direction))));
+		if ($line_slug === '') {
+			$line_slug = 'TREIN-' . strtoupper(substr(md5((string) $direction['operator_code'] . '|' . (string) $direction['series_key']), 0, 8));
+		}
+		return 'NL-' . ($operator_slug !== '' ? $operator_slug : strtoupper(sanitize_title((string) $direction['operator_code']))) . '-' . $line_slug;
+	}
+
+	private static function get_lines($include_hidden = false) {
+		$lines = array();
+		foreach (self::get_directions($include_hidden) as $direction) {
+			$key = (string) $direction['operator_code'] . '|' . (string) $direction['series_key'];
+			if (!isset($lines[$key])) {
+				$line_code = strtoupper(trim((string) $direction['line_code']));
+				$operator_name = trim((string) $direction['operator_name']);
+				$display_code = $line_code !== '' ? $line_code : (string) $direction['train_type'];
+				$lines[$key] = array(
+					'line_ref' => self::line_ref($direction),
+					'line_code' => $line_code,
+					'display_code' => $display_code,
+					'operator_name' => $operator_name,
+					'label' => '',
+					'directions' => array(),
+				);
+			}
+			$lines[$key]['directions'][] = $direction;
+		}
+
+		$lines = array_values($lines);
+		foreach ($lines as &$line) {
+			$routes = array();
+			foreach ($line['directions'] as $direction) {
+				$departure = trim((string) $direction['departure_name']);
+				$destination = trim((string) $direction['destination_name']);
+				if ($departure !== '' && $destination !== '') {
+					$routes[] = 'van ' . $departure . ' naar ' . $destination;
+				}
+			}
+			$routes = array_values(array_unique($routes));
+			$route_label = !empty($routes) ? ' ' . $routes[0] : '';
+			$operator_label = $line['operator_name'] !== '' ? ' - ' . $line['operator_name'] : '';
+			$line['label'] = trim($line['display_code'] . $route_label . $operator_label);
+			unset($line['display_code']);
+		}
+		unset($line);
+		usort($lines, function ($a, $b) {
+			$a_group = self::line_sort_group($a);
+			$b_group = self::line_sort_group($b);
+			if ($a_group !== $b_group) {
+				return $a_group - $b_group;
+			}
+			$label_order = strnatcasecmp($a['label'], $b['label']);
+			return $label_order !== 0 ? $label_order : strcmp($a['line_ref'], $b['line_ref']);
+		});
+		return $lines;
+	}
+
+	private static function line_sort_group(array $line) {
+		$sort_code = strtoupper(trim((string) $line['line_code']));
+		if ($sort_code === '' && !empty($line['directions'][0]['train_type'])) {
+			$sort_code = strtoupper(trim((string) $line['directions'][0]['train_type']));
+		}
+
+		if (strpos($sort_code, 'ICD') === 0 || strpos($sort_code, 'INTERCITY DIRECT') === 0) {
+			return 0;
+		}
+		if (strpos($sort_code, 'IC') === 0 || strpos($sort_code, 'INTERCITY') === 0) {
+			return 1;
+		}
+		if (strpos($sort_code, 'S') === 0 || strpos($sort_code, 'SPRINTER') === 0) {
+			return 2;
+		}
+		if (strpos($sort_code, 'RE') === 0) {
+			return 3;
+		}
+		if (strpos($sort_code, 'RS') === 0) {
+			return 4;
+		}
+		return 5;
+	}
+
+	private static function find_line(array $lines, $line_ref) {
+		foreach ($lines as $line) {
+			if ($line['line_ref'] === $line_ref) {
+				return $line;
+			}
+			foreach ($line['directions'] as $direction) {
+				if (self::legacy_line_ref($direction) === $line_ref) {
+					return $line;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static function find_line_direction(array $line, $direction_bucket) {
+		foreach ($line['directions'] as $direction) {
+			if ((string) $direction['direction_bucket'] === (string) $direction_bucket) {
+				return $direction;
+			}
+		}
+		return null;
+	}
+
 	public static function get_operators() {
 		global $wpdb;
 		if (!self::is_data_available()) {
@@ -2508,6 +3231,7 @@ class OV_Trein_Dienstregeling {
 	}
 
 	public static function render_shortcode($atts) {
+		global $wpdb;
 		$atts = shortcode_atts(array(), $atts, 'ov_trein_dienstregeling');
 		self::ensure_direction_signature_current();
 
@@ -2525,10 +3249,42 @@ class OV_Trein_Dienstregeling {
 		}
 
 		$selected_direction = isset($_GET['ovtd_direction']) ? sanitize_text_field(wp_unslash($_GET['ovtd_direction'])) : '';
+		$selected_line = isset($_GET['ovtd_line']) ? sanitize_text_field(wp_unslash($_GET['ovtd_line'])) : '';
 		$selected_variant = isset($_GET['ovtd_variant']) ? sanitize_text_field(wp_unslash($_GET['ovtd_variant'])) : '';
-		$variants = $selected_direction ? self::get_variants($selected_direction) : array();
-		$opposite_direction = $selected_direction ? self::get_opposite_direction_ref($selected_direction) : '';
-		$has_opposite_direction = $selected_direction && $opposite_direction !== '' && !empty(self::get_variants($opposite_direction));
+		$lines = self::get_lines(false);
+		$legacy_direction_ref = '';
+		if ($selected_line === '' && $selected_direction !== '' && !in_array($selected_direction, array('even', 'odd'), true)) {
+			$legacy_direction_ref = $selected_direction;
+			$legacy_direction = $wpdb->get_row(
+				$wpdb->prepare('SELECT * FROM ' . self::table('directions') . ' WHERE direction_ref = %s', $legacy_direction_ref),
+				ARRAY_A
+			);
+			if ($legacy_direction) {
+				$selected_line = self::line_ref($legacy_direction);
+				$selected_direction = (string) $legacy_direction['direction_bucket'];
+			}
+		}
+		$line = $selected_line !== '' ? self::find_line($lines, $selected_line) : null;
+		if (!$line) {
+			$selected_line = '';
+			$selected_direction = '';
+		}
+		$direction = null;
+		if ($line) {
+			$direction = in_array($selected_direction, array('even', 'odd'), true)
+				? self::find_line_direction($line, $selected_direction)
+				: null;
+			if (!$direction && !empty($line['directions'])) {
+				$direction = $line['directions'][0];
+				$selected_direction = (string) $direction['direction_bucket'];
+			}
+		}
+		$selected_direction_ref = $direction ? (string) $direction['direction_ref'] : '';
+		$variants = $selected_direction_ref ? self::get_variants($selected_direction_ref) : array();
+		$opposite_bucket = $selected_direction === 'even' ? 'odd' : ($selected_direction === 'odd' ? 'even' : '');
+		$opposite_direction_data = $line && $opposite_bucket !== '' ? self::find_line_direction($line, $opposite_bucket) : null;
+		$opposite_direction = $opposite_direction_data ? (string) $opposite_direction_data['direction_ref'] : '';
+		$has_opposite_direction = $opposite_direction !== '' && !empty(self::get_variants($opposite_direction));
 		$current_service_date = self::get_current_service_date();
 		$tomorrow_service_date = date('Y-m-d', strtotime($current_service_date . ' +1 day'));
 
@@ -2539,17 +3295,18 @@ class OV_Trein_Dienstregeling {
 		<div class="ovtd-wrapper">
 			<form class="ovtd-form" method="get">
 				<?php foreach ($_GET as $key => $value) : ?>
-					<?php if (!in_array($key, array('ovtd_direction', 'ovtd_variant'), true) && !is_array($value)) : ?>
+					<?php if (!in_array($key, array('ovtd_line', 'ovtd_direction', 'ovtd_variant'), true) && !is_array($value)) : ?>
 						<input type="hidden" name="<?php echo esc_attr($key); ?>" value="<?php echo esc_attr(wp_unslash($value)); ?>" />
 					<?php endif; ?>
 				<?php endforeach; ?>
+				<input type="hidden" name="ovtd_direction" value="<?php echo esc_attr($selected_direction); ?>" />
 				<label>
-					<span>Trein</span>
-					<select name="ovtd_direction" onchange="this.form.ovtd_variant.value=''; this.form.submit();">
-						<option value="">Kies een trein</option>
-						<?php foreach ($directions as $direction) : ?>
-							<option value="<?php echo esc_attr($direction['direction_ref']); ?>" <?php selected($selected_direction, $direction['direction_ref']); ?>>
-								<?php echo esc_html($direction['label']); ?>
+					<span>Treindienst</span>
+					<select name="ovtd_line" onchange="this.form.ovtd_variant.value=''; this.form.ovtd_direction.value=''; this.form.submit();">
+						<option value="">Kies een treinverbinding</option>
+						<?php foreach ($lines as $line_option) : ?>
+							<option value="<?php echo esc_attr($line_option['line_ref']); ?>" <?php selected($selected_line, $line_option['line_ref']); ?>>
+								<?php echo esc_html($line_option['label']); ?>
 							</option>
 						<?php endforeach; ?>
 					</select>
@@ -2567,19 +3324,19 @@ class OV_Trein_Dienstregeling {
 				</label>
 				<?php if ($selected_direction) : ?>
 					<div class="ovtd-quick-switch" aria-label="Snel datum kiezen">
-						<?php echo self::render_quick_date_link('Vandaag', $current_service_date, $variants, $selected_variant, $selected_direction); ?>
-						<?php echo self::render_quick_date_link('Morgen', $tomorrow_service_date, $variants, $selected_variant, $selected_direction); ?>
+						<?php echo self::render_quick_date_link('Vandaag', $current_service_date, $variants, $selected_variant, $selected_line, $selected_direction); ?>
+						<?php echo self::render_quick_date_link('Morgen', $tomorrow_service_date, $variants, $selected_variant, $selected_line, $selected_direction); ?>
 					</div>
 				<?php endif; ?>
-				<?php if ($selected_direction && $selected_variant && $has_opposite_direction) : ?>
-					<button type="submit" class="ovtd-opposite" onclick="this.form.ovtd_direction.value='<?php echo esc_js($opposite_direction); ?>'; this.form.ovtd_variant.value='<?php echo esc_js($selected_variant); ?>';">Omgekeerde richting</button>
+				<?php if ($selected_direction_ref && $selected_variant && $has_opposite_direction) : ?>
+					<button type="submit" class="ovtd-opposite" data-analytics-direction="<?php echo esc_attr($opposite_direction); ?>" onclick="this.form.ovtd_direction.value='<?php echo esc_js($opposite_bucket); ?>'; this.form.ovtd_variant.value='<?php echo esc_js($selected_variant); ?>';">Omgekeerde richting</button>
 				<?php endif; ?>
 				<button type="submit">Zoeken</button>
 			</form>
 			<?php
-			if ($selected_direction && $selected_variant) {
+			if ($selected_direction_ref && $selected_variant) {
 				$label = self::selected_variant_label($variants, $selected_variant);
-				echo self::render_schedule($selected_direction, $selected_variant, $label);
+				echo self::render_schedule($selected_direction_ref, $selected_variant, $label);
 			}
 			?>
 		</div>
@@ -2587,7 +3344,7 @@ class OV_Trein_Dienstregeling {
 		return ob_get_clean();
 	}
 
-	private static function render_quick_date_link($label, $date, array $variants, $selected_variant, $direction_ref) {
+	private static function render_quick_date_link($label, $date, array $variants, $selected_variant, $line_ref, $direction_bucket) {
 		$available = false;
 		foreach ($variants as $variant) {
 			if ($variant['date'] === $date) {
@@ -2603,7 +3360,7 @@ class OV_Trein_Dienstregeling {
 		if ($selected_variant === $date) {
 			$classes[] = 'is-active';
 		}
-		$url = add_query_arg(array('ovtd_direction' => $direction_ref, 'ovtd_variant' => $date));
+		$url = add_query_arg(array('ovtd_line' => $line_ref, 'ovtd_direction' => $direction_bucket, 'ovtd_variant' => $date));
 		return '<a class="' . esc_attr(implode(' ', $classes)) . '" href="' . esc_url($url) . '">' . esc_html($label) . '</a>';
 	}
 
@@ -2614,44 +3371,6 @@ class OV_Trein_Dienstregeling {
 			return date('Y-m-d', $timestamp - DAY_IN_SECONDS);
 		}
 		return date('Y-m-d', $timestamp);
-	}
-
-	private static function get_opposite_direction_ref($direction_ref) {
-		global $wpdb;
-
-		$direction = $wpdb->get_row(
-			$wpdb->prepare('SELECT * FROM ' . self::table('directions') . ' WHERE direction_ref = %s', $direction_ref),
-			ARRAY_A
-		);
-		if (!$direction) {
-			return '';
-		}
-
-		$opposite_bucket = ((string) $direction['direction_bucket'] === 'even') ? 'odd' : (((string) $direction['direction_bucket'] === 'odd') ? 'even' : '');
-		if ($opposite_bucket === '' || empty($direction['series_key'])) {
-			return '';
-		}
-
-		$opposite = $wpdb->get_var(
-			$wpdb->prepare(
-				'
-				SELECT direction_ref
-				FROM ' . self::table('directions') . '
-				WHERE series_key = %s
-					AND operator_code = %s
-					AND direction_bucket = %s
-					AND direction_ref <> %s
-				ORDER BY label ASC
-				LIMIT 1
-				',
-				$direction['series_key'],
-				$direction['operator_code'],
-				$opposite_bucket,
-				$direction_ref
-			)
-		);
-
-		return $opposite ? (string) $opposite : '';
 	}
 
 	private static function get_delivery_range() {
@@ -2809,6 +3528,14 @@ class OV_Trein_Dienstregeling {
 		}
 		$variant_label = $variant_label !== '' ? $variant_label : date_i18n('j F Y', strtotime($service_date));
 		$valid_date_range = 'Geldig op: ' . date_i18n('d-m-Y', strtotime($service_date));
+		$direction_display_label = (string) $direction['label'];
+		$direction_prefix = trim((string) (isset($direction['line_code']) ? $direction['line_code'] : ''));
+		if ($direction_prefix === '') {
+			$direction_prefix = trim((string) (isset($direction['train_type']) ? $direction['train_type'] : ''));
+		}
+		if ($direction_prefix !== '' && strpos($direction_display_label, $direction_prefix . ' ') === 0) {
+			$direction_display_label = substr($direction_display_label, strlen($direction_prefix) + 1);
+		}
 		$background = self::FALLBACK_COLOR;
 		$text_color = '#FFFFFF';
 		$current_timestamp = current_time('timestamp');
@@ -2835,6 +3562,7 @@ class OV_Trein_Dienstregeling {
 			$extra_stops = array_merge($extra_stops, $added_stops);
 			$times = array_merge($times, $extra_times, $added_stop_times);
 			$realtime_delays = array_merge($realtime_delays, $extra_delays, $added_stop_delays);
+			self::apply_realtime_short_turn_cancellations($journeys, $stops, $realtime_delays);
 
 			if (!empty($extra_journeys)) {
 				/*
@@ -2851,6 +3579,7 @@ class OV_Trein_Dienstregeling {
 			}
 		}
 		$route = self::route_label($stops);
+		$route_heading = trim((string) $direction['train_type'] . ' ' . $route);
 		$live_route_by_journey = array();
 		foreach ($realtime_delays as $realtime_key => $realtime_row) {
 			$separator = strpos((string) $realtime_key, '|');
@@ -2864,15 +3593,45 @@ class OV_Trein_Dienstregeling {
 				$live_route_by_journey[$journey_ref] = $route_display;
 			}
 		}
+		$composition_points = array();
+		$station_codes_by_journey = array();
+		foreach ($journeys as $journey) {
+			$journey_ref = isset($journey['journey_ref']) ? (string) $journey['journey_ref'] : '';
+			if ($journey_ref === '') {
+				continue;
+			}
+			$composition_points[$journey_ref] = self::get_next_train_composition_point($journey, $stops, $times, $realtime_delays, $service_date);
+			$station_codes_by_journey[$journey_ref] = $composition_points[$journey_ref]['station_code'];
+		}
+		$stored_presentations = self::get_train_presentation_map_for_schedule($journeys, $service_date, $station_codes_by_journey);
+		$journey_presentations = array();
+		foreach ($journeys as $journey) {
+			$journey_ref = isset($journey['journey_ref']) ? (string) $journey['journey_ref'] : '';
+			$train_number = isset($journey['train_number']) ? self::normalize_train_number($journey['train_number']) : '';
+			if ($journey_ref === '') {
+				continue;
+			}
+			$presentation = isset($stored_presentations[$journey_ref]) ? $stored_presentations[$journey_ref] : array();
+			$composition_point = isset($composition_points[$journey_ref]) ? $composition_points[$journey_ref] : array();
+			$journey_presentations[$journey_ref] = array(
+				'train_number' => $train_number,
+				'train_type' => !empty($presentation['train_type']) ? (string) $presentation['train_type'] : (isset($direction['train_type']) ? (string) $direction['train_type'] : ''),
+				'train_type_code' => !empty($presentation['train_type_code']) ? (string) $presentation['train_type_code'] : '',
+				'units' => isset($presentation['units']) && is_array($presentation['units']) ? $presentation['units'] : array(),
+				'station_code' => isset($composition_point['station_code']) ? (string) $composition_point['station_code'] : '',
+				'timestamp' => isset($composition_point['timestamp']) ? (int) $composition_point['timestamp'] : 0,
+			);
+		}
+		$station_departure_page_links = self::get_station_departure_page_links();
 
 		ob_start();
 		?>
-		<div class="ovtd-schedule">
+		<div class="ovtd-schedule" data-ovtd-ajax-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>" data-analytics-product="ov_trein_dienstregeling" data-analytics-line-or-connection="<?php echo esc_attr($direction['label']); ?>" data-analytics-service-ref="<?php echo esc_attr($direction_ref); ?>" data-analytics-direction="<?php echo esc_attr($direction_ref); ?>" data-analytics-service-date="<?php echo esc_attr($service_date); ?>" data-analytics-route="<?php echo esc_attr($route); ?>">
 			<div class="ovtd-line-heading">
-				<span class="ovtd-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html(self::train_badge($direction['train_type'])); ?></span>
+				<span class="ovtd-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html(self::get_line_badge($direction['train_type'], $direction['line_code'])); ?></span>
 				<div>
-					<div class="ovtd-route"><?php echo esc_html($route); ?></div>
-					<div class="ovtd-variant"><?php echo esc_html($direction['label']); ?> · <?php echo esc_html($variant_label); ?></div>
+					<div class="ovtd-route"><?php echo esc_html($route_heading); ?></div>
+					<div class="ovtd-variant"><?php echo esc_html($direction_display_label); ?> · <?php echo esc_html($variant_label); ?></div>
 					<?php if ($valid_date_range) : ?><div class="ovtd-valid-dates"><?php echo esc_html($valid_date_range); ?></div><?php endif; ?>
 				</div>
 				<div class="ovtd-meta-container">
@@ -2896,7 +3655,7 @@ class OV_Trein_Dienstregeling {
 					?>
 					<div class="ovtd-grid <?php echo esc_attr($density_class); ?>" style="--ovtd-columns: <?php echo esc_attr((string) $journey_count); ?>;">
 						<div class="ovtd-stop ovtd-head">Station</div>
-						<?php foreach ($journeys as $journey) : ?>
+						<?php foreach ($journeys as $journey_index => $journey) : ?>
 							<?php
 							/*
 							 * Elke kolom moet een zichtbaar label hebben, niet alleen de
@@ -2911,12 +3670,13 @@ class OV_Trein_Dienstregeling {
 							$col_number = isset($journey['train_number']) ? (string) $journey['train_number'] : '';
 							$col_label = trim($col_number);
 							$route_display = isset($live_route_by_journey[$journey['journey_ref']]) ? (string) $live_route_by_journey[$journey['journey_ref']] : '';
+							$trip_aria_label = 'Bekijk rit ' . $col_label;
 							?>
 							<div class="ovtd-time ovtd-head">
 								<?php if (!empty($journey['is_extra_train'])) : ?>
-									<span class="ov-extra-train-badge" style="background-color:#003082;color:#fff;padding:2px 4px;border-radius:3px;font-size:10px;white-space:nowrap;">Extra trein <?php echo esc_html($col_number); ?></span>
+									<button type="button" class="ovtd-trip-trigger" data-ovtd-trip-trigger="<?php echo esc_attr((string) $journey_index); ?>" aria-haspopup="dialog" aria-label="<?php echo esc_attr($trip_aria_label); ?>"><span class="ov-extra-train-badge" style="background-color:#003082;color:#fff;padding:2px 4px;border-radius:3px;font-size:10px;white-space:nowrap;">Extra trein <?php echo esc_html($col_number); ?></span></button>
 								<?php elseif ($col_label !== '') : ?>
-									<span class="ovtd-regular-train-label" style="font-size:11px;font-weight:700;color:#861121;white-space:nowrap;"><?php echo esc_html($col_label); ?></span>
+									<button type="button" class="ovtd-trip-trigger" data-ovtd-trip-trigger="<?php echo esc_attr((string) $journey_index); ?>" aria-haspopup="dialog" aria-label="<?php echo esc_attr($trip_aria_label); ?>"><span class="ovtd-regular-train-label" style="font-size:11px;font-weight:700;color:#861121;white-space:nowrap;"><?php echo esc_html($col_label); ?></span></button>
 								<?php endif; ?>
 								<?php if ($route_display !== '') : ?><span class="ovtd-live-route" style="display:block;font-size:9px;line-height:1.2;font-weight:400;white-space:normal;"><?php echo esc_html($route_display); ?></span><?php endif; ?>
 							</div>
@@ -2926,8 +3686,8 @@ class OV_Trein_Dienstregeling {
 						foreach ($stops as $stop_index => $stop) :
 							$row_class = ($stop_index % 2 === 0) ? 'ovtd-row-even' : 'ovtd-row-odd';
 							?>
-							<div class="ovtd-stop <?php echo esc_attr($row_class); ?>"><?php echo esc_html($stop['station_name']); ?></div>
-							<?php foreach ($journeys as $journey) : ?>
+							<div class="ovtd-stop <?php echo esc_attr($row_class); ?>"><?php echo self::render_station_name_link($stop, $station_departure_page_links); ?></div>
+							<?php foreach ($journeys as $journey_index => $journey) : ?>
 								<?php
 								$key = $journey['journey_ref'] . '|' . $stop['station_code'];
 								$cell = isset($times[$key]) ? $times[$key] : array('departure' => '', 'arrival' => '');
@@ -2938,22 +3698,67 @@ class OV_Trein_Dienstregeling {
 								$d_info = self::filter_stale_delay_info($d_info, $display, $service_date);
 
 								$departure_attr = ($stop_index === 0 && $display !== '') ? ' data-ovtd-departure="' . esc_attr((string) self::service_day_order_seconds((int) $journey['departure_seconds'])) . '"' : '';
+								$has_departure = !empty($cell['departure']) && $display !== '';
 								?>
-								<div class="ovtd-time <?php echo esc_attr($row_class); ?>"<?php echo $departure_attr; ?>><?php echo wp_kses_post(self::format_stop_display($display, $d_info, false, false, $single_event)); ?></div>
+				<div class="ovtd-time <?php echo esc_attr($row_class); ?>"<?php echo $departure_attr; ?>><?php if ($has_departure) : ?><button type="button" class="ovtd-trip-trigger ovtd-trip-time-trigger" data-ovtd-trip-trigger="<?php echo esc_attr((string) $journey_index); ?>" aria-haspopup="dialog" aria-label="Bekijk rit <?php echo esc_attr((string) $journey['train_number'] . ' bij ' . $stop['station_name']); ?>"><?php endif; ?><?php echo wp_kses_post(self::format_stop_display_with_extra_stop($display, $d_info, $single_event)); ?><?php if ($has_departure) : ?></button><?php endif; ?></div>
 							<?php endforeach; ?>
 						<?php endforeach; ?>
 					</div>
 				</div>
 				<button type="button" class="ovtd-scroll ovtd-scroll-right" data-ovtd-scroll="1">›</button>
 			</div>
-			<?php echo self::render_mobile_cards($journeys, $stops, $times, $direction, $background, $text_color, $realtime_delays, $service_date, $live_route_by_journey); ?>
+			<?php echo self::render_mobile_cards($journeys, $stops, $times, $direction, $background, $text_color, $realtime_delays, $service_date, $live_route_by_journey, $journey_presentations); ?>
+			<dialog class="ovtd-trip-dialog" aria-label="Treinritdetails">
+				<div class="ovtd-trip-dialog-panel">
+					<form method="dialog"><button type="submit" class="ovtd-trip-dialog-close" aria-label="Sluiten">×</button></form>
+					<div class="ovtd-trip-dialog-content"></div>
+				</div>
+			</dialog>
 		</div>
-		<?php echo self::render_print_schedule($journeys, $stops, $times, $direction, $background, $text_color, $route, $valid_date_range, $variant_label, $live_route_by_journey); ?>
+		<?php echo self::render_print_schedule($journeys, $stops, $times, $direction, $background, $text_color, $route_heading, $valid_date_range, $variant_label, $live_route_by_journey, $realtime_delays); ?>
 		<?php
 		return ob_get_clean();
 	}
 
-	private static function render_print_schedule(array $journeys, array $stops, array $times, array $direction, $background, $text_color, $route, $valid_date_range, $variant_label, array $live_route_by_journey = array()) {
+	private static function get_station_departure_page_links() {
+		global $wpdb;
+		static $cache = null;
+		if ($cache !== null) {
+			return $cache;
+		}
+
+		$cache = array();
+		$posts = $wpdb->get_results("SELECT ID, post_content FROM {$wpdb->posts} WHERE post_status = 'publish' AND post_content LIKE '%[ov_halte%'", ARRAY_A);
+		foreach ($posts as $post) {
+			$url = get_permalink((int) $post['ID']);
+			if (!$url) {
+				continue;
+			}
+			if (preg_match_all('/\b(station|stations)\s*=\s*"([^"]+)"/i', $post['post_content'], $matches, PREG_SET_ORDER)) {
+				foreach ($matches as $match) {
+					$codes = preg_split('/[\s,;|]+/', $match[2]);
+					foreach ($codes as $code) {
+						$code = strtolower(trim($code));
+						if ($code !== '') {
+							$cache[$code] = $url;
+						}
+					}
+				}
+			}
+		}
+		return $cache;
+	}
+
+	private static function render_station_name_link(array $stop, array $link_map) {
+		$name = isset($stop['station_name']) ? (string) $stop['station_name'] : '';
+		$station_code = isset($stop['station_code']) ? strtolower(trim((string) $stop['station_code'])) : '';
+		if ($station_code !== '' && isset($link_map[$station_code])) {
+			return '<a class="ovtd-station-link" href="' . esc_url($link_map[$station_code]) . '" title="' . esc_attr('Bekijk actuele vertrektijden voor ' . $name) . '">' . esc_html($name) . '</a>';
+		}
+		return esc_html($name);
+	}
+
+	private static function render_print_schedule(array $journeys, array $stops, array $times, array $direction, $background, $text_color, $route, $valid_date_range, $variant_label, array $live_route_by_journey = array(), array $realtime_delays = array()) {
 		if (empty($journeys) || empty($stops)) {
 			return '';
 		}
@@ -2977,10 +3782,10 @@ class OV_Trein_Dienstregeling {
 			<?php foreach ($chunks as $chunk_index => $chunk_journeys) : ?>
 				<div class="ovtd-print-chunk">
 					<div class="ovtd-line-heading">
-						<span class="ovtd-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html(self::train_badge($direction['train_type'])); ?></span>
+						<span class="ovtd-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html(self::get_line_badge($direction['train_type'], $direction['line_code'])); ?></span>
 						<div>
 							<div class="ovtd-route"><?php echo esc_html($route); ?></div>
-							<div class="ovtd-variant"><?php echo esc_html($direction['label']); ?> · <?php echo esc_html($variant_label); ?> (Deel <?php echo ($chunk_index + 1) . '/' . $total_chunks; ?>)</div>
+							<div class="ovtd-variant"><?php echo esc_html($direction_display_label); ?> · <?php echo esc_html($variant_label); ?> (Deel <?php echo ($chunk_index + 1) . '/' . $total_chunks; ?>)</div>
 							<?php if ($valid_date_range) : ?><div class="ovtd-valid-dates"><?php echo esc_html($valid_date_range); ?></div><?php endif; ?>
 						</div>
 						<?php if ($logo_url) : ?>
@@ -3006,8 +3811,11 @@ class OV_Trein_Dienstregeling {
 								$key = $journey['journey_ref'] . '|' . $stop['station_code'];
 								$cell = isset($times[$key]) ? $times[$key] : array('departure' => '', 'arrival' => '');
 								$display = self::stop_display_time($cell, $stop_index, $last_index);
+								$single_event = self::single_stop_event_type($cell, $stop_index, $last_index);
+								$d_key = $journey['journey_ref'] . '|' . strtolower($stop['station_code']);
+								$d_info = isset($realtime_delays[$d_key]) ? $realtime_delays[$d_key] : self::get_delay_info_for_journey($realtime_delays, $journey['journey_ref'], $stop['station_code']);
 								?>
-								<div class="ovtd-time <?php echo esc_attr($row_class); ?>"><?php echo wp_kses_post(self::format_stop_display($display)); ?></div>
+								<div class="ovtd-time <?php echo esc_attr($row_class); ?>"><?php echo wp_kses_post(self::format_stop_display_with_extra_stop($display, $d_info, $single_event)); ?></div>
 							<?php endforeach; ?>
 						<?php endforeach; ?>
 					</div>
@@ -3053,10 +3861,8 @@ class OV_Trein_Dienstregeling {
 
 	/**
 	 * Public wrapper so other Ovalino plugins (e.g. Ovalino Map) can build a
-	 * "line badge" for a train direction the same way this plugin does: the
-	 * line code when known (regional operators via IFF today; NS is expected
-	 * to start delivering this the same way from December), otherwise the
-	 * abbreviated train type (IC/Spr/Snl/etc).
+	 * "line badge" for a train direction: the supplied line code or train
+	 * series when available, otherwise the abbreviated train type.
 	 */
 	public static function get_line_badge($train_type, $line_code = '') {
 		$line_code = strtoupper(trim((string) $line_code));
@@ -3282,14 +4088,14 @@ class OV_Trein_Dienstregeling {
 		return 'departure';
 	}
 
-	private static function format_stop_display($display, $delay_info = null, $prev_cancelled = false, $next_cancelled = false, $single_event = '') {
+	private static function format_stop_display($display, $delay_info = null, $single_event = '') {
 		$is_cancelled = !empty($delay_info['is_cancelled']);
 
 		$arrival = is_array($display) && isset($display['arrival']) ? (string) $display['arrival'] : '';
 		$departure = is_array($display) && isset($display['departure']) ? (string) $display['departure'] : '';
 		$has_event_cancellations = is_array($delay_info) && (
-			(array_key_exists('arrival_cancelled', $delay_info) && $delay_info['arrival_cancelled'] !== null) ||
-			(array_key_exists('departure_cancelled', $delay_info) && $delay_info['departure_cancelled'] !== null)
+			!empty($delay_info['arrival_cancelled']) ||
+			!empty($delay_info['departure_cancelled'])
 		);
 
 		/* RitInfo distinguishes WT=32 (cancelled departure) from WT=39
@@ -3299,7 +4105,9 @@ class OV_Trein_Dienstregeling {
 			$departure_cancelled = !empty($delay_info['departure_cancelled']);
 			$event_time = function ($time, $cancelled) use ($delay_info) {
 				if ($cancelled) return '<span style="color:#d93025;font-weight:bold;"><s style="color:#d93025;">' . esc_html($time) . '</s></span>';
-				return self::format_time_with_realtime_delay(esc_html($time), $delay_info);
+				$event_delay_info = $delay_info;
+				$event_delay_info['is_cancelled'] = false;
+				return self::format_time_with_realtime_delay(esc_html($time), $event_delay_info);
 			};
 			if ($arrival !== '' && $departure !== '' && $arrival !== $departure) {
 				$arrival_html = $event_time($arrival, $arrival_cancelled);
@@ -3324,7 +4132,8 @@ class OV_Trein_Dienstregeling {
 			} else {
 				$cancelled = $arrival_cancelled || $departure_cancelled;
 			}
-			return $event_time($time_val, $cancelled) . ($cancelled ? '<br /><span class="ov-cancelled" style="font-size:11px;color:#d93025;font-weight:bold;">Rijdt niet</span>' : '');
+			$show_cancelled_label = $single_event === 'arrival' ? $arrival_cancelled : $departure_cancelled;
+			return $event_time($time_val, $cancelled) . ($show_cancelled_label ? '<br /><span class="ov-cancelled" style="font-size:11px;color:#d93025;font-weight:bold;">Rijdt niet</span>' : '');
 		}
 
 		// If display is a dual A/V array
@@ -3334,22 +4143,6 @@ class OV_Trein_Dienstregeling {
 				$parts = array();
 				$parts[] = '<span class="ovtd-time-label">A:</span> <span style="color: #d93025; font-weight: bold;"><s style="color: #d93025;">' . esc_html($arrival) . '</s></span>';
 				$parts[] = '<span class="ovtd-time-label">V:</span> ' . self::format_time_with_realtime_delay(esc_html($departure), $delay_info);
-				return implode('<br />', $parts);
-			}
-
-			// If this stop runs, but train terminates here (next stop is cancelled)
-			if ($next_cancelled && !$prev_cancelled) {
-				$parts = array();
-				$parts[] = '<span class="ovtd-time-label">A:</span> <span class="ovtd-time-value">' . self::format_time_with_realtime_delay(esc_html($arrival), $delay_info) . '</span>';
-				$parts[] = '<span class="ovtd-time-label">V:</span> ' . self::format_time_with_realtime_delay(esc_html($departure), array('is_cancelled' => true, 'delay_seconds' => 0));
-				return implode('<br />', $parts);
-			}
-
-			// If this stop runs, but train started here (prev stop was cancelled)
-			if ($prev_cancelled && !$next_cancelled) {
-				$parts = array();
-				$parts[] = '<span class="ovtd-time-label">A:</span> <span style="color: #d93025; font-weight: bold;"><s style="color: #d93025;">' . esc_html($arrival) . '</s></span>';
-				$parts[] = '<span class="ovtd-time-label">V:</span> <span class="ovtd-time-value">' . self::format_time_with_realtime_delay(esc_html($departure), $delay_info) . '</span>';
 				return implode('<br />', $parts);
 			}
 
@@ -3380,6 +4173,15 @@ class OV_Trein_Dienstregeling {
 		return implode('<br />', $parts);
 	}
 
+	private static function format_stop_display_with_extra_stop($display, $delay_info = null, $single_event = '') {
+		$html = self::format_stop_display($display, $delay_info, $single_event);
+		if (empty($delay_info['is_extra_stop']) || $display === '') {
+			return $html;
+		}
+
+		return $html . '<br /><span class="ov-extra-train-badge" style="background-color:#003082;color:#fff;padding:2px 4px;border-radius:3px;font-size:10px;white-space:nowrap;display:inline-block;">Extra stop</span>';
+	}
+
 	private static function route_label(array $stops) {
 		if (empty($stops)) {
 			return 'Route';
@@ -3393,6 +4195,7 @@ class OV_Trein_Dienstregeling {
 		if (!$d_info || empty($d_info['delay_seconds'])) {
 			return $d_info;
 		}
+		$stale_after = !empty($d_info['is_extra_stop']) ? HOUR_IN_SECONDS : (2 * HOUR_IN_SECONDS);
 		// If the stop is cancelled, keep the cancellation information
 		if (!empty($d_info['is_cancelled'])) {
 			return $d_info;
@@ -3413,30 +4216,113 @@ class OV_Trein_Dienstregeling {
 		if (!empty($d_info['expected_time'])) {
 			try {
 				$exp_dt = new DateTimeImmutable($d_info['expected_time'], wp_timezone());
-				if (($now_ts - $exp_dt->getTimestamp()) > 30 * MINUTE_IN_SECONDS) {
+				if (($now_ts - $exp_dt->getTimestamp()) > $stale_after) {
 					return null;
 				}
 			} catch (Exception $e) {}
 		}
 
-		// If the train departed/passed this stop more than 30 minutes ago, do not display active delay
-		if (($now_ts - $expected_ts) > 30 * MINUTE_IN_SECONDS) {
-			return null;
-		}
-
-		// If scheduled departure is more than 45 minutes in the past and expected departure is also passed,
-		// or if scheduled departure was more than 90 minutes ago (and departure is not actively in the future):
-		if (($now_ts - $sched_ts) > 45 * MINUTE_IN_SECONDS && ($now_ts - $expected_ts) > 10 * MINUTE_IN_SECONDS) {
-			return null;
-		}
-		if (($now_ts - $sched_ts) > 90 * MINUTE_IN_SECONDS && $now_ts >= $expected_ts) {
+		// Keep stop-level delay history for the same two-hour window as the feed data.
+		if (($now_ts - $expected_ts) > $stale_after) {
 			return null;
 		}
 
 		return $d_info;
 	}
 
-	private static function render_mobile_cards(array $journeys, array $stops, array $times, array $direction, $background, $text_color, array $realtime_delays = array(), $service_date = '', array $live_route_by_journey = array()) {
+	private static function apply_realtime_short_turn_cancellations(array $journeys, array $stops, array &$realtime_delays) {
+		foreach ($journeys as $journey) {
+			if (!empty($journey['is_extra_train'])) {
+				continue;
+			}
+			$journey_ref = isset($journey['journey_ref']) ? (string) $journey['journey_ref'] : '';
+			if ($journey_ref === '') {
+				continue;
+			}
+
+			$short_turn_stop_index = null;
+			foreach ($stops as $stop_index => $stop) {
+				$station_code = isset($stop['station_code']) ? trim((string) $stop['station_code']) : '';
+				if ($station_code === '') {
+					continue;
+				}
+				$key = $journey_ref . '|' . strtolower($station_code);
+				$delay_info = isset($realtime_delays[$key])
+					? $realtime_delays[$key]
+					: self::get_delay_info_for_journey($realtime_delays, $journey_ref, $station_code);
+				$change_type = $delay_info && isset($delay_info['change_type']) ? (int) $delay_info['change_type'] : 0;
+				$arrival_cancelled = $delay_info && !empty($delay_info['arrival_cancelled']);
+				$departure_cancelled = $delay_info && !empty($delay_info['departure_cancelled']);
+				$train_ends_here = $departure_cancelled && !$arrival_cancelled;
+				if ($delay_info && ($change_type === 34 || $train_ends_here)) {
+					$short_turn_stop_index = $stop_index;
+				}
+			}
+
+			if ($short_turn_stop_index === null) {
+				continue;
+			}
+			for ($stop_index = $short_turn_stop_index + 1; $stop_index < count($stops); $stop_index++) {
+				$station_code = isset($stops[$stop_index]['station_code']) ? trim((string) $stops[$stop_index]['station_code']) : '';
+				if ($station_code === '') {
+					continue;
+				}
+				$key = $journey_ref . '|' . strtolower($station_code);
+				$realtime_delays[$key] = array(
+					'delay_seconds' => 0,
+					'is_cancelled' => true,
+					'arrival_cancelled' => true,
+					'departure_cancelled' => true,
+					'change_type' => 34,
+				);
+			}
+		}
+	}
+
+	private static function render_train_presentation(array $presentation) {
+		$train_type = isset($presentation['train_type']) ? trim((string) $presentation['train_type']) : '';
+		$train_number = isset($presentation['train_number']) ? trim((string) $presentation['train_number']) : '';
+		$station_code = isset($presentation['station_code']) ? trim((string) $presentation['station_code']) : '';
+		$timestamp = isset($presentation['timestamp']) ? (int) $presentation['timestamp'] : 0;
+		$units = isset($presentation['units']) && is_array($presentation['units']) ? $presentation['units'] : array();
+		$has_details = $train_type !== '' || !empty($units);
+
+		ob_start();
+		?>
+		<div class="ovtd-trip-presentation" data-ovtd-composition data-train-number="<?php echo esc_attr($train_number); ?>" data-station-code="<?php echo esc_attr($station_code); ?>" data-timestamp="<?php echo esc_attr((string) $timestamp); ?>" data-requested="0" <?php echo $has_details ? '' : 'hidden'; ?>>
+			<div class="ovtd-trip-consist">
+				<div class="ovtd-trip-train-type" <?php echo $train_type !== '' ? '' : 'hidden'; ?>>Treintype: <strong><?php echo esc_html($train_type); ?></strong></div>
+				<div class="ovtd-consist-visual" <?php echo !empty($units) ? '' : 'hidden'; ?>>
+					<?php $rendered_units = 0; ?>
+					<?php foreach ($units as $unit) : ?>
+						<?php
+						if (!is_array($unit)) {
+							continue;
+						}
+						$unit_type = isset($unit['type']) ? trim((string) $unit['type']) : '';
+						$designation = isset($unit['designation']) ? trim((string) $unit['designation']) : '';
+						$number = isset($unit['number']) ? trim((string) $unit['number']) : '';
+						$label = trim(implode(' ', array_filter(array($unit_type, $designation, $number))));
+						if ($label === '') {
+							continue;
+						}
+						?>
+						<?php if ($rendered_units > 0) : ?><span class="ovtd-consist-coupler" aria-hidden="true"></span><?php endif; ?>
+						<span class="ovtd-consist-unit">
+							<img class="ovtd-consist-image" data-ovtd-unit-image alt="<?php echo esc_attr($label); ?>" hidden loading="eager" decoding="async" />
+							<span class="ovtd-consist-label"><?php echo esc_html($label); ?></span>
+						</span>
+						<?php $rendered_units++; ?>
+					<?php endforeach; ?>
+				</div>
+			</div>
+			<div class="ovtd-trip-information" data-ovtd-train-information hidden></div>
+		</div>
+		<?php
+		return ob_get_clean();
+	}
+
+	private static function render_mobile_cards(array $journeys, array $stops, array $times, array $direction, $background, $text_color, array $realtime_delays = array(), $service_date = '', array $live_route_by_journey = array(), array $journey_presentations = array()) {
 		if (empty($journeys) || empty($stops)) {
 			return '';
 		}
@@ -3444,7 +4330,7 @@ class OV_Trein_Dienstregeling {
 		ob_start();
 		?>
 		<div class="ovtd-mobile-cards">
-			<?php foreach ($journeys as $journey) : ?>
+			<?php foreach ($journeys as $journey_index => $journey) : ?>
 				<?php
 				$departure_time = self::format_seconds((int) $journey['departure_seconds']);
 				$first = $stops[0];
@@ -3454,12 +4340,14 @@ class OV_Trein_Dienstregeling {
 				$first_time = isset($times[$first_key]['departure']) ? $times[$first_key]['departure'] : $departure_time;
 				$last_time = isset($times[$last_key]['arrival']) ? $times[$last_key]['arrival'] : self::format_seconds((int) $journey['arrival_seconds']);
 				$live_route = isset($live_route_by_journey[$journey['journey_ref']]) ? (string) $live_route_by_journey[$journey['journey_ref']] : '';
+				$presentation = isset($journey_presentations[$journey['journey_ref']]) ? $journey_presentations[$journey['journey_ref']] : array();
 				?>
-				<div class="ovtd-mobile-card" tabindex="0">
+				<div class="ovtd-mobile-card" data-ovtd-trip-card="<?php echo esc_attr((string) $journey_index); ?>" tabindex="0">
 					<div class="ovtd-mobile-card-head">
-						<span class="ovtd-mobile-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html(self::train_badge($direction['train_type'])); ?></span>
+						<span class="ovtd-mobile-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html(self::get_line_badge($direction['train_type'], $direction['line_code'])); ?></span>
 						<span class="ovtd-mobile-card-trip">Vertrek <?php echo esc_html($first_time); ?> naar <?php echo esc_html($last['station_name']); ?></span>
 					</div>
+					<?php echo self::render_train_presentation($presentation); ?>
 					<?php if ($live_route !== '') : ?><div class="ovtd-live-route" style="margin:4px 0;font-size:11px;line-height:1.3;"><?php echo esc_html($live_route); ?></div><?php endif; ?>
 					<div class="ovtd-mobile-card-stops">
 						<?php foreach ($stops as $stop_index => $stop) : ?>
@@ -3475,18 +4363,10 @@ class OV_Trein_Dienstregeling {
 							$d_info = isset($realtime_delays[$d_key]) ? $realtime_delays[$d_key] : self::get_delay_info_for_journey($realtime_delays, $journey['journey_ref'], $stop['station_code']);
 							$d_info = self::filter_stale_delay_info($d_info, $display, $service_date);
 
-							$prev_st = ($stop_index > 0) ? $stops[$stop_index - 1]['station_code'] : '';
-							$next_st = ($stop_index < $last_index) ? $stops[$stop_index + 1]['station_code'] : '';
-							$prev_k = $prev_st !== '' ? $journey['journey_ref'] . '|' . strtolower($prev_st) : '';
-							$next_k = $next_st !== '' ? $journey['journey_ref'] . '|' . strtolower($next_st) : '';
-							$prev_delay = $prev_st !== '' ? (isset($realtime_delays[$prev_k]) ? $realtime_delays[$prev_k] : self::get_delay_info_for_journey($realtime_delays, $journey['journey_ref'], $prev_st)) : null;
-							$next_delay = $next_st !== '' ? (isset($realtime_delays[$next_k]) ? $realtime_delays[$next_k] : self::get_delay_info_for_journey($realtime_delays, $journey['journey_ref'], $next_st)) : null;
-							$prev_canc = ($prev_delay && !empty($prev_delay['is_cancelled']));
-							$next_canc = ($next_delay && !empty($next_delay['is_cancelled']));
 							?>
 							<div class="ovtd-mobile-stop-row">
 								<span><?php echo esc_html($stop['station_name']); ?></span>
-								<strong><?php echo wp_kses_post(self::format_stop_display($display, $d_info, $prev_canc, $next_canc, $single_event)); ?></strong>
+								<strong><?php echo wp_kses_post(self::format_stop_display_with_extra_stop($display, $d_info, $single_event)); ?></strong>
 							</div>
 						<?php endforeach; ?>
 					</div>
@@ -3530,6 +4410,16 @@ class OV_Trein_Dienstregeling {
 		$journey_refs_by_lookup = array();
 		$lookup_refs = array();
 		$journey_by_ref = array();
+		$replacement_refs_by_lookup = array();
+		$journey_number_counts = array();
+		$scheduled_numbers = array();
+		foreach ($journeys as $journey) {
+			$number = self::normalize_train_number(isset($journey['train_number']) ? $journey['train_number'] : '');
+			if ($number !== '') {
+				$scheduled_numbers[$number] = true;
+				$journey_number_counts[$number] = isset($journey_number_counts[$number]) ? $journey_number_counts[$number] + 1 : 1;
+			}
+		}
 		foreach ($journeys as $journey) {
 			if (!empty($journey['is_extra_train'])) {
 				continue;
@@ -3552,6 +4442,18 @@ class OV_Trein_Dienstregeling {
 					$journey_refs_by_lookup[$variant][$journey_ref] = true;
 				}
 			}
+			$train_number = self::normalize_train_number(isset($journey['train_number']) ? $journey['train_number'] : '');
+			if ($train_number === '' || $journey_number_counts[$train_number] !== 1) {
+				continue;
+			}
+			foreach (self::get_replacement_train_number_variants($train_number) as $replacement_number) {
+				if (isset($scheduled_numbers[$replacement_number])) {
+					continue;
+				}
+				$lookup_refs[] = $replacement_number;
+				$journey_refs_by_lookup[$replacement_number][$journey_ref] = true;
+				$replacement_refs_by_lookup[$replacement_number][$journey_ref] = true;
+			}
 		}
 		$lookup_refs = array_values(array_unique($lookup_refs));
 		if (empty($lookup_refs)) {
@@ -3569,16 +4471,36 @@ class OV_Trein_Dienstregeling {
 		$params = array_merge($lookup_refs, array($updated_after));
 		$rows = $wpdb->get_results($wpdb->prepare($query, ...$params), ARRAY_A);
 
-		$times = array();
+		$replacement_route_overlap = array();
+		foreach ((array) $rows as $row) {
+			$source_ref = trim((string) $row['journey_ref']);
+			if (!isset($replacement_refs_by_lookup[$source_ref]) || !empty($row['is_cancelled']) || self::is_realtime_extra_train_row($row)) {
+				continue;
+			}
+			if (!empty($row['service_date']) && (string) $row['service_date'] !== (string) $service_date) {
+				continue;
+			}
+			$stop_code = strtolower(trim((string) $row['stop_code']));
+			foreach (array_keys($replacement_refs_by_lookup[$source_ref]) as $scheduled_ref) {
+				$key = $scheduled_ref . '|' . $stop_code;
+				$cell = isset($times[$key]) ? $times[$key] : array();
+				if (!empty($cell['arrival']) || !empty($cell['departure'])) {
+					$replacement_route_overlap[$source_ref] = true;
+					break;
+				}
+			}
+		}
+
+		$added_times = array();
 		$delays = array();
 		$extra_stops = array();
 		$route_displays = array();
 		$now = new DateTimeImmutable('now', wp_timezone());
 		foreach ((array) $rows as $row) {
-			if ($has_route_column && empty($row['route_display'])) {
+		if (!empty($row['is_cancelled'])) {
 				continue;
 			}
-			if (!empty($row['is_extra_train']) || in_array((int) $row['change_type'], array(24, 38), true)) {
+			if (self::is_realtime_extra_train_row($row)) {
 				continue;
 			}
 			if (!empty($row['service_date']) && (string) $row['service_date'] !== (string) $service_date) {
@@ -3586,6 +4508,9 @@ class OV_Trein_Dienstregeling {
 			}
 
 			$source_ref = trim((string) $row['journey_ref']);
+			if (isset($replacement_refs_by_lookup[$source_ref]) && empty($replacement_route_overlap[$source_ref])) {
+				continue;
+			}
 			$matched_refs = isset($journey_refs_by_lookup[$source_ref]) ? array_keys($journey_refs_by_lookup[$source_ref]) : array();
 			// A bare train number can map to more than one selected timetable run.
 			// Do not attach its added stops unless the database reference is exact.
@@ -3612,7 +4537,7 @@ class OV_Trein_Dienstregeling {
 			} catch (Exception $e) {
 				continue;
 			}
-			if ($expected < $now->modify('-30 minutes')) {
+			if ($expected < $now->modify('-1 hour')) {
 				continue;
 			}
 
@@ -3639,10 +4564,11 @@ class OV_Trein_Dienstregeling {
 			$delay_seconds = (int) $row['delay_seconds'];
 			$scheduled_time = $expected->setTimestamp($expected->getTimestamp() - $delay_seconds);
 			$time = $scheduled_time->format('H:i');
-			$times[$key] = array('arrival' => $time, 'departure' => $time);
+			$added_times[$key] = array('arrival' => $time, 'departure' => $time, 'is_extra_stop' => true);
 			$delays[$key] = array(
 				'delay_seconds' => $delay_seconds,
 				'is_cancelled' => !empty($row['is_cancelled']),
+				'is_extra_stop' => true,
 				'arrival_cancelled' => isset($row['arrival_cancelled']) ? $row['arrival_cancelled'] : null,
 				'departure_cancelled' => isset($row['departure_cancelled']) ? $row['departure_cancelled'] : null,
 				'route_display' => isset($row['route_display']) ? (string) $row['route_display'] : '',
@@ -3655,7 +4581,47 @@ class OV_Trein_Dienstregeling {
 			);
 		}
 
-		return array($times, $delays, array_values($extra_stops), $route_displays);
+		return array($added_times, $delays, array_values($extra_stops), $route_displays);
+	}
+
+	private static function is_realtime_extra_train_row(array $row) {
+		$journey_ref = isset($row['journey_ref']) ? trim((string) $row['journey_ref']) : '';
+		return !empty($row['is_extra_train']) ||
+			(isset($row['change_type']) && in_array((int) $row['change_type'], array(24, 31), true)) ||
+			self::extract_base_train_number($journey_ref) !== null;
+	}
+
+	private static function sanitize_realtime_station_cancellation(array $row) {
+		$change_type = isset($row['change_type']) ? (int) $row['change_type'] : 0;
+		if ($change_type === 32) {
+			$row['is_cancelled'] = 1;
+			$row['arrival_cancelled'] = 0;
+			$row['departure_cancelled'] = 1;
+			return $row;
+		}
+		if ($change_type === 39) {
+			$row['is_cancelled'] = 0;
+			$row['arrival_cancelled'] = 1;
+			$row['departure_cancelled'] = 0;
+			return $row;
+		}
+
+		// The realtime daemon stores prioritized cancellation types as WT=62.
+		$is_cancellation_change = in_array($change_type, array(25, 44, 62), true);
+		// Some feeds store an explicit cancellation flag without a change type.
+		$has_untyped_cancellation = $change_type === 0 && !empty($row['is_cancelled']);
+		if ($is_cancellation_change || $has_untyped_cancellation) {
+			return $row;
+		}
+
+		$row['is_cancelled'] = 0;
+		if (isset($row['arrival_cancelled'])) {
+			$row['arrival_cancelled'] = 0;
+		}
+		if (isset($row['departure_cancelled'])) {
+			$row['departure_cancelled'] = 0;
+		}
+		return $row;
 	}
 
 	private static function get_realtime_extra_train_columns(array $journeys, array $stops, array $times, $service_date) {
@@ -3673,15 +4639,13 @@ class OV_Trein_Dienstregeling {
 		if (!(bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table))) return array($extra_journeys, $extra_times, $extra_delays, $extra_stops);
 
 		/*
-			 * WT=38 is the documented InfoPlus semantic for an extra train. WT=24
-			 * is retained for feeds that publish the same fact at run level. Deliberately do
-		 * not infer it from a 300xxx number: those numbers are only a useful
-		 * matching aid and a number alone must never create a phantom journey.
+		 * Explicit extra-train flags and recognized replacement numbers are
+		 * separate runs. Their base number is used only to select the timetable.
 		 */
 		$realtime_columns = $wpdb->get_col("DESCRIBE $table", 0);
 		$has_route_column = in_array('route_display', (array) $realtime_columns, true);
 		$route_select = $has_route_column ? 'route_display' : "'' AS route_display";
-		$rows = $wpdb->get_results($wpdb->prepare("SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, is_extra_train, change_type, $route_select FROM $table WHERE updated_at >= %s AND expected_time IS NOT NULL AND (is_extra_train = 1 OR change_type IN (24, 38))", gmdate('Y-m-d H:i:s', time() - (2 * HOUR_IN_SECONDS))), ARRAY_A);
+		$rows = $wpdb->get_results($wpdb->prepare("SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, is_extra_train, change_type, $route_select FROM $table WHERE updated_at >= %s AND expected_time IS NOT NULL AND (is_extra_train = 1 OR change_type IN (24, 31) OR journey_ref REGEXP '^(1[0-9]{5}|2[0-9]{5}|3[0-9]{5}|69[0-9]{4}|7[0-4][0-9]{4})$')", gmdate('Y-m-d H:i:s', time() - (2 * HOUR_IN_SECONDS))), ARRAY_A);
 		if (empty($rows)) return array($extra_journeys, $extra_times, $extra_delays, $extra_stops);
 
 		$timezone = wp_timezone();
@@ -3692,7 +4656,6 @@ class OV_Trein_Dienstregeling {
 		$grouped = array();
 
 		foreach ((array) $rows as $row) {
-			if ($has_route_column && empty($row['route_display'])) continue;
 			// A train number is reused every day.  Never attach today's live run
 			// to another selected timetable date.
 			if (!empty($row['service_date']) && (string) $row['service_date'] !== (string) $service_date) continue;
@@ -3760,9 +4723,11 @@ class OV_Trein_Dienstregeling {
 				$station_name = $wpdb->get_var($wpdb->prepare('SELECT station_name FROM ' . self::table('stations') . ' WHERE LOWER(station_code) = %s LIMIT 1', $row_scode));
 				if ($station_name === null || $station_name === '') continue;
 				$found_in_grid = false;
+				$expected = new DateTimeImmutable((string) $row['expected_time'], wp_timezone());
+				$scheduled = $expected->modify(((int) $row['delay_seconds'] < 0 ? '+' : '-') . abs((int) $row['delay_seconds']) . ' seconds');
 				foreach ($stops as $stop) {
 					if (strtolower((string) $stop['station_code']) === $row_scode) {
-						$time = (new DateTimeImmutable((string) $row['expected_time'], wp_timezone()))->format('H:i');
+						$time = $scheduled->format('H:i');
 						$extra_times[$virtual_ref . '|' . $stop['station_code']] = array('arrival' => $time, 'departure' => $time);
 						$extra_delays[$virtual_ref . '|' . $row_scode] = array(
 							'delay_seconds' => (int) $row['delay_seconds'],
@@ -3777,7 +4742,7 @@ class OV_Trein_Dienstregeling {
 					/* The live feed supplies the factual stop list.  Resolve a name
 					 * from the imported station table and retain the event time as an
 					 * ordering hint for the route grid. */
-					$time = (new DateTimeImmutable((string) $row['expected_time'], wp_timezone()))->format('H:i');
+					$time = $scheduled->format('H:i');
 					$extra_times[$virtual_ref . '|' . $row_scode] = array('arrival' => $time, 'departure' => $time);
 					$extra_delays[$virtual_ref . '|' . $row_scode] = array(
 						'delay_seconds' => (int) $row['delay_seconds'],
@@ -3850,6 +4815,16 @@ class OV_Trein_Dienstregeling {
 		$lookup_journey_refs = array();
 		$scheduled_refs_by_lookup = array();
 		$scheduled_journey_refs = array();
+		$replacement_refs_by_lookup = array();
+		$journey_number_counts = array();
+		$scheduled_numbers = array();
+		foreach ($journeys as $journey) {
+			$number = self::normalize_train_number(isset($journey['train_number']) ? $journey['train_number'] : '');
+			if ($number !== '') {
+				$scheduled_numbers[$number] = true;
+				$journey_number_counts[$number] = isset($journey_number_counts[$number]) ? $journey_number_counts[$number] + 1 : 1;
+			}
+		}
 		foreach ($journeys as $journey) {
 			$scheduled_ref = isset($journey['journey_ref']) ? trim((string) $journey['journey_ref']) : '';
 			if ($scheduled_ref === '') {
@@ -3869,10 +4844,35 @@ class OV_Trein_Dienstregeling {
 					$scheduled_refs_by_lookup[$variant][] = $scheduled_ref;
 				}
 			}
+			$train_number = self::normalize_train_number(isset($journey['train_number']) ? $journey['train_number'] : '');
+			if ($train_number === '' || $journey_number_counts[$train_number] !== 1) {
+				continue;
+			}
+			foreach (self::get_replacement_train_number_variants($train_number) as $replacement_number) {
+				if (isset($scheduled_numbers[$replacement_number])) {
+					continue;
+				}
+				$lookup_journey_refs[] = $replacement_number;
+				$scheduled_refs_by_lookup[$replacement_number][] = $scheduled_ref;
+				$replacement_refs_by_lookup[$replacement_number][$scheduled_ref] = true;
+			}
 		}
 		$lookup_journey_refs = array_values(array_unique($lookup_journey_refs));
 		if (empty($lookup_journey_refs) || empty($st_codes)) {
 			return array();
+		}
+		$route_journey_refs = array_keys($scheduled_journey_refs);
+		$route_placeholders = implode(',', array_fill(0, count($route_journey_refs), '%s'));
+		$route_rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT journey_ref, LOWER(station_code) AS station_code FROM ' . self::table('journey_stops') . ' WHERE journey_ref IN (' . $route_placeholders . ')',
+				$route_journey_refs
+			),
+			ARRAY_A
+		);
+		$scheduled_route_stops = array();
+		foreach ((array) $route_rows as $route_row) {
+			$scheduled_route_stops[$route_row['journey_ref']][(string) $route_row['station_code']] = true;
 		}
 		$delays = array();
 		// Try local DB table first
@@ -3903,6 +4903,11 @@ class OV_Trein_Dienstregeling {
 				});
 
 				foreach ($rows as $r) {
+					$r = self::sanitize_realtime_station_cancellation($r);
+					$is_replacement = isset($replacement_refs_by_lookup[$r['journey_ref']]) && !isset($scheduled_journey_refs[$r['journey_ref']]);
+					if ($is_replacement) {
+						continue;
+					}
 					/* A stale or misconfigured upstream cancellation flag must not
 					 * turn a spoorwijziging into 'Rijdt niet' in the timetable. */
 					if (in_array((int) $r['change_type'], array(20, 21, 23), true) || !empty($r['platform_changed'])) {
@@ -3931,10 +4936,15 @@ class OV_Trein_Dienstregeling {
 						// cancellation or delay out to every matching timetable run.
 						$matched_refs = isset($scheduled_journey_refs[$r['journey_ref']]) ? array($r['journey_ref']) : array();
 					}
+					if ($is_replacement) {
+						$matched_refs = array_values(array_filter($matched_refs, function ($matched_ref) use ($scheduled_route_stops, $stop_code_lower) {
+							return isset($scheduled_route_stops[$matched_ref][$stop_code_lower]);
+						}));
+					}
 
 					foreach ($matched_refs as $matched_ref) {
 						$key = $matched_ref . '|' . $stop_code_lower;
-						if (!isset($delays[$key])) {
+						if (!isset($delays[$key]) || $is_replacement) {
 							$delays[$key] = $r;
 						}
 					}
@@ -3970,13 +4980,15 @@ class OV_Trein_Dienstregeling {
 
 	public static function extract_base_train_number($train_num) {
 		$train_num = trim((string) $train_num);
-		if (strlen($train_num) === 6 && ctype_digit($train_num)) {
-			$val = (int) $train_num;
+		if (ctype_digit($train_num)) {
 			$rest = null;
-			if (($val >= 100000 && $val <= 399999) || ($val >= 700000 && $val <= 749999)) {
-				$rest = substr($train_num, 1);
-			} elseif ($val >= 690000 && $val <= 699999) {
-				$rest = substr($train_num, 2);
+			if (strlen($train_num) === 6) {
+				$val = (int) $train_num;
+				if (($val >= 100000 && $val <= 399999) || ($val >= 700000 && $val <= 749999)) {
+					$rest = substr($train_num, 1);
+				} elseif ($val >= 690000 && $val <= 699999) {
+					$rest = substr($train_num, 2);
+				}
 			}
 			if ($rest !== null) {
 				$base = ltrim($rest, '0');
@@ -3986,6 +4998,32 @@ class OV_Trein_Dienstregeling {
 			}
 		}
 		return null;
+	}
+
+	public static function get_replacement_train_number_variants($train_number) {
+		$train_number = self::normalize_train_number($train_number);
+		if ($train_number === '' || !ctype_digit($train_number) || (int) $train_number < 1) {
+			return array();
+		}
+
+		// InfoPlus replacement ranges: 1xxxxx-3xxxxx, 69xxxx, and 700000-749999.
+		$number = (int) $train_number;
+		$variants = array();
+		if ($number <= 99999) {
+			foreach (array('1', '2', '3') as $prefix) {
+				$variants[] = $prefix . str_pad($train_number, 5, '0', STR_PAD_LEFT);
+			}
+		}
+		if ($number <= 49999) {
+			$variants[] = '7' . str_pad($train_number, 5, '0', STR_PAD_LEFT);
+		}
+		if ($number <= 9999) {
+			$variants[] = '69' . str_pad($train_number, 4, '0', STR_PAD_LEFT);
+		}
+
+		return array_values(array_unique(array_filter($variants, function ($variant) {
+			return self::extract_base_train_number($variant) !== null;
+		})));
 	}
 
 	private static function get_realtime_journey_ref_variants($journey_ref) {
@@ -4070,6 +5108,9 @@ class OV_Trein_Dienstregeling {
 			.ovtd-meta-container{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:6px;}
 			.ovtd-operator-logo{max-width:40px;max-height:40px;width:auto;height:auto;object-fit:contain;}
 			.ovtd-print{padding:0 14px;height:38px;border:0;border-radius:999px;background:#fff;color:#861121;font-family:circularstd-bold,sans-serif;cursor:pointer;border:1px solid rgba(134,17,33,.15);}
+			.ovtd-schedule .ovtd-trip-trigger{appearance:none!important;-webkit-appearance:none!important;display:inline!important;background:transparent!important;border:0!important;border-radius:0!important;box-shadow:none!important;margin:0!important;min-height:0!important;min-width:0!important;padding:0!important;color:inherit!important;font:inherit!important;line-height:inherit!important;text-align:inherit!important;white-space:inherit!important;text-decoration:none!important;vertical-align:baseline!important;cursor:pointer!important;}
+			.ovtd-schedule .ovtd-trip-trigger:focus-visible{outline:2px solid #174a7e!important;outline-offset:2px;border-radius:3px!important;}
+			.ovtd-trip-time-trigger{vertical-align:baseline;}
 			.ovtd-badge{min-width:38px;height:38px;padding:0 8px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-family:circularstd-bold,sans-serif;font-size:14px;}
 			.ovtd-route{font-family:circularstd-bold,sans-serif;font-size:18px;color:#861121;}
 			.ovtd-variant,.ovtd-valid-dates{font-family:circularstd-bold,sans-serif;font-size:11px;line-height:1.35;color:#861121;margin-top:2px;}
@@ -4080,6 +5121,8 @@ class OV_Trein_Dienstregeling {
 			.ovtd-grid.ovtd-density-ultra-dense{grid-template-columns:minmax(160px,1fr) repeat(var(--ovtd-columns),minmax(96px,.35fr));}
 			.ovtd-stop,.ovtd-time{padding:7px 5px;border-bottom:1px solid rgba(134,17,33,.13);font-size:14px;white-space:nowrap;}
 			.ovtd-stop{position:sticky;left:0;background:#fff;z-index:1;font-weight:700;box-shadow:2px 0 4px rgba(0,0,0,.08);}
+			.ovtd-station-link{color:inherit;text-decoration:underline;text-decoration-color:rgba(134,17,33,.35);text-underline-offset:2px;}
+			.ovtd-station-link:hover{text-decoration-color:currentColor;}
 			.ovtd-time{text-align:center;}
 			.ov-delay{display:inline-block;margin-left:2px;color:#d93025;font-weight:700;font-size:11px;}
 			.ovtd-time-label{font-weight:700;}
@@ -4091,8 +5134,27 @@ class OV_Trein_Dienstregeling {
 			.ovtd-mobile-card{border:1px solid rgba(134,17,33,.14);border-radius:14px;padding:11px 12px;margin:0 0 12px;}
 			.ovtd-mobile-card-head{display:flex;gap:9px;align-items:center;font-family:circularstd-bold,sans-serif;color:#861121;}
 			.ovtd-mobile-badge{min-width:30px;height:30px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-size:13px;}
+			.ovtd-trip-presentation{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);align-items:center;gap:12px;margin:9px 0 10px;padding:8px 9px;border-radius:9px;background:#f7f8fa;color:#24292e;font:12px/1.35 Arial,sans-serif;}
+			.ovtd-trip-presentation[hidden],.ovtd-trip-train-type[hidden],.ovtd-consist-visual[hidden],.ovtd-trip-information[hidden]{display:none !important;}
+			.ovtd-trip-consist{min-width:0;}
+			.ovtd-trip-train-type{margin-bottom:5px;font-size:13px;}
+			.ovtd-consist-visual{display:flex;align-items:flex-end;gap:0;max-width:100%;overflow-x:auto;padding:3px 2px 4px;}
+			.ovtd-consist-unit{display:inline-flex;flex:0 0 auto;flex-direction:column;align-items:center;gap:2px;min-width:74px;color:#24292e;font-size:10px;font-weight:700;line-height:1.2;text-align:center;}
+			.ovtd-consist-image{display:block;width:auto;max-width:280px;height:48px;object-fit:contain;}
+			.ovtd-consist-label{max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+			.ovtd-consist-coupler{display:block;flex:0 0 10px;height:2px;margin:0 1px 13px;background:#59616b;}
+			.ovtd-trip-information{min-width:0;margin-top:0;}
+			.ovtd-trip-information-row{display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-top:1px solid rgba(36,41,46,.06);}
+			.ovtd-trip-information-label{font-weight:700;}
+			.ovtd-trip-information-value{text-align:right;}
+			.ovtd-trip-dialog{width:min(760px,calc(100vw - 32px));max-width:760px;max-height:90vh;overflow:auto;padding:20px;border:0;border-radius:16px;color:#24292e;box-shadow:0 16px 48px rgba(0,0,0,.25);}
+			.ovtd-trip-dialog::backdrop{background:rgba(0,0,0,.58);}
+			.ovtd-trip-dialog-panel{position:relative;padding-top:20px;}
+			.ovtd-trip-dialog-close{position:absolute;top:-15px;right:-12px;width:36px;height:36px;border:0;border-radius:50%;background:#f1f2f4;color:#333;font-size:25px;line-height:1;cursor:pointer;}
+			.ovtd-trip-dialog .ovtd-mobile-card{display:block;margin:0;}
 			.ovtd-mobile-stop-row{display:flex;justify-content:space-between;border-top:1px solid rgba(134,17,33,.1);padding:7px 0;}
-			@media (orientation:portrait){.ovtd-table-shell{display:none}.ovtd-mobile-cards{display:block}}
+			@media (orientation:portrait){.ovtd-table-shell{display:none}.ovtd-mobile-cards{display:block}.ovtd-trip-presentation{grid-template-columns:minmax(0,1fr);align-items:stretch}.ovtd-trip-information{margin-top:5px}}
+			@media (max-width: 640px){.ovtd-consist-image{max-width:230px;height:42px}.ovtd-trip-dialog{padding:14px}.ovtd-trip-dialog-panel{padding-top:18px}}
 			.ovtd-print-schedule { display: none; }
 			@media print {
 				@page { size: landscape; margin: 8mm; }
@@ -4199,6 +5261,159 @@ class OV_Trein_Dienstregeling {
 		wp_add_inline_script(
 			'ovtd-frontend',
 			"(function(){
+				function trackEvent(name,params){
+				if(typeof window.gtag==='function'){
+					window.gtag('event',name,params);
+					return;
+				}
+				var dataLayer=window.dataLayer=window.dataLayer||[];
+				var eventData={event:name};
+				Object.keys(params||{}).forEach(function(key){eventData[key]=params[key];});
+				dataLayer.push(eventData);
+				}
+				function scheduleParams(schedule){
+					return {
+						transit_product:schedule.dataset.analyticsProduct||'',
+						line_or_connection:schedule.dataset.analyticsLineOrConnection||'',
+						service_ref:schedule.dataset.analyticsServiceRef||'',
+						direction:schedule.dataset.analyticsDirection||'',
+						service_date:schedule.dataset.analyticsServiceDate||'',
+						route:schedule.dataset.analyticsRoute||''
+					};
+				}
+				function trackScheduleViews(){
+					document.querySelectorAll('.ovtd-schedule[data-analytics-product]').forEach(function(schedule){
+						trackEvent('schedule_search',scheduleParams(schedule));
+					});
+				}
+				if(document.readyState==='loading'){
+					document.addEventListener('DOMContentLoaded',trackScheduleViews);
+				}else{
+					trackScheduleViews();
+				}
+				document.addEventListener('click',function(event){
+					var target=event.target&&event.target.closest?event.target:null;
+					if(!target){return;}
+					var directionButton=target.closest('.ovtd-opposite');
+					if(directionButton){
+						var wrapper=directionButton.closest('.ovtd-wrapper');
+						var schedule=wrapper?wrapper.querySelector('.ovtd-schedule[data-analytics-product]'):null;
+						if(schedule){
+							var params=scheduleParams(schedule);
+							params.previous_direction=params.direction;
+							params.direction=directionButton.dataset.analyticsDirection||'';
+							trackEvent('schedule_direction_change',params);
+						}
+					}
+				});
+				var compositionQueue=[];
+				var compositionRequestsActive=0;
+				function renderCompositionImages(details,units){
+					var visual=details.querySelector('.ovtd-consist-visual');
+					if(!visual){visual=document.createElement('div');visual.className='ovtd-consist-visual';var consist=details.querySelector('.ovtd-trip-consist')||details;consist.appendChild(visual);}
+					visual.replaceChildren();
+					(units||[]).forEach(function(unit){
+						if(!unit||typeof unit!=='object'){return;}
+									var label=String(unit.label||[unit.type,unit.designation,unit.number].filter(Boolean).join(' ')).trim();
+									if(!label){return;}
+									if(visual.childElementCount){var coupler=document.createElement('span');coupler.className='ovtd-consist-coupler';coupler.setAttribute('aria-hidden','true');visual.appendChild(coupler);}
+						var piece=document.createElement('span');piece.className='ovtd-consist-unit';
+						if(unit.image_url){var image=document.createElement('img');image.className='ovtd-consist-image';image.alt=label;image.loading='eager';image.decoding='async';image.src=String(unit.image_url);piece.appendChild(image);}
+						var name=document.createElement('span');name.className='ovtd-consist-label';name.textContent=label;piece.appendChild(name);visual.appendChild(piece);
+					});
+					visual.hidden=!visual.childElementCount;
+				}
+				function renderTrainInformation(details,information){
+					information=information&&typeof information==='object'?information:{};
+					var facilities=Array.isArray(information.facilities)?information.facilities.map(function(value){
+						var key=String(value||'').trim().toUpperCase().replace(/[_-]+/g,' ');
+						var labels={'STILTE':'Stiltezone aanwezig','STILTEZONE':'Stiltezone aanwezig','STROOM':'Stopcontacten','TOEGANKELIJK':'Rolstoeltoegankelijk','FIETS':'Fiets mag mee (buiten de spits)'};
+						return labels[key]||key.toLowerCase().replace(/(^|\s)\S/g,function(character){return character.toUpperCase();});
+					}).filter(Boolean):[];
+					var crowd=String(information.crowd||'').trim();
+					var seats=information.seats!==null&&information.seats!==''&&isFinite(Number(information.seats))&&Number(information.seats)>=0?Number(information.seats)+' zitplaatsen':'';
+					var bicycleSpaces=information.bicycle_spaces!==null&&information.bicycle_spaces!==''&&isFinite(Number(information.bicycle_spaces))&&Number(information.bicycle_spaces)>=0?Number(information.bicycle_spaces)+' fietsplaatsen':'';
+					var values=[];
+					if(crowd){values.push(['Verwachte drukte',crowd]);}
+					if(seats){values.push(['Zitplaatsen',seats]);}
+					if(bicycleSpaces){values.push(['Fiets',bicycleSpaces]);}
+					if(facilities.length){values.push(['Overige voorzieningen',facilities.join(', ')]);}
+					var container=details.querySelector('[data-ovtd-train-information]');
+					if(!container){container=document.createElement('div');container.className='ovtd-trip-information';container.setAttribute('data-ovtd-train-information','');details.appendChild(container);}
+					container.setAttribute('role','group');
+					container.setAttribute('aria-label','Treininformatie');
+					container.replaceChildren();
+					if(!values.length){container.hidden=true;return;}
+					values.forEach(function(row){
+						var element=document.createElement('div');element.className='ovtd-trip-information-row';
+						var label=document.createElement('span');label.className='ovtd-trip-information-label';label.textContent=row[0];
+						var value=document.createElement('span');value.className='ovtd-trip-information-value';value.textContent=row[1];
+						element.appendChild(label);element.appendChild(value);container.appendChild(element);
+					});
+					container.hidden=false;
+				}
+				function runCompositionQueue(){
+					while(compositionRequestsActive<2&&compositionQueue.length){
+						(function(task){
+							compositionRequestsActive++;
+							var details=task.details;
+							var body=new URLSearchParams({action:'ovtd_get_train_composition',train_number:details.dataset.trainNumber||'',station_code:details.dataset.stationCode||'',timestamp:details.dataset.timestamp||''});
+							fetch(task.schedule.dataset.ovtdAjaxUrl,{method:'POST',credentials:'same-origin',headers:{'Accept':'application/json','Content-Type':'application/x-www-form-urlencoded; charset=UTF-8'},body:body.toString()})
+								.then(function(response){return response.json().then(function(data){if(!response.ok){throw new Error('HTTP '+response.status);}return data;});})
+								.then(function(payload){
+									if(!payload||!payload.success||!payload.data){throw new Error('Geen treinpresentatie ontvangen.');}
+									var type=String(payload.data.train_type||'').trim();
+									var typeNode=details.querySelector('.ovtd-trip-train-type');
+									if(type){if(!typeNode){typeNode=document.createElement('div');typeNode.className='ovtd-trip-train-type';var consist=details.querySelector('.ovtd-trip-consist')||details;consist.insertBefore(typeNode,consist.firstChild);}typeNode.replaceChildren(document.createTextNode('Treintype: '));var typeStrong=document.createElement('strong');typeStrong.textContent=type;typeNode.appendChild(typeStrong);typeNode.hidden=false;}
+									if(Array.isArray(payload.data.composition)&&payload.data.composition.length){renderCompositionImages(details,payload.data.composition);}
+									renderTrainInformation(details,payload.data.information);
+									details.hidden=false;
+									details.dataset.requested='2';
+								})
+								.catch(function(error){details.dataset.requested='0';details.dataset.requestFailed='1';if(window.console&&console.warn){console.warn('OV Trein Dienstregeling: NS-treininfo kon niet worden geladen.',error);}})
+								.finally(function(){compositionRequestsActive--;runCompositionQueue();});
+						})(compositionQueue.shift());
+					}
+				}
+				function loadTripComposition(card,schedule){
+					var details=card&&card.querySelector?card.querySelector('[data-ovtd-composition]'):null;
+					if(!details||details.dataset.requested==='1'||details.dataset.requested==='2'||details.dataset.requestFailed==='1'){return;}
+					if(!details.dataset.trainNumber||!details.dataset.stationCode||!details.dataset.timestamp||!schedule.dataset.ovtdAjaxUrl){return;}
+					var timestamp=parseInt(details.dataset.timestamp,10);
+					if(!timestamp||Math.abs(timestamp-(Date.now()/1000))>86400){return;}
+					details.dataset.requested='1';
+					compositionQueue.push({details:details,schedule:schedule});runCompositionQueue();
+				}
+				document.querySelectorAll('.ovtd-schedule').forEach(function(schedule){
+					var cards=schedule.querySelectorAll('.ovtd-mobile-card[data-ovtd-trip-card]');
+					var cardsContainer=schedule.querySelector('.ovtd-mobile-cards');
+					if('IntersectionObserver' in window&&cardsContainer){
+						var observer=new IntersectionObserver(function(entries){entries.forEach(function(entry){if(entry.isIntersecting){observer.unobserve(entry.target);loadTripComposition(entry.target,schedule);}});},{rootMargin:'500px 0px'});
+						cards.forEach(function(card){observer.observe(card);});
+					}else if(cardsContainer&&window.getComputedStyle(cardsContainer).display!=='none'){
+						Array.prototype.slice.call(cards,0,3).forEach(function(card){loadTripComposition(card,schedule);});
+					}
+					var dialog=schedule.querySelector('.ovtd-trip-dialog');
+					if(dialog){dialog.addEventListener('click',function(event){if(event.target===dialog){dialog.close();}});}
+				});
+				document.addEventListener('click',function(event){
+					var trigger=event.target&&event.target.closest?event.target.closest('.ovtd-trip-trigger[data-ovtd-trip-trigger]'):null;
+					if(!trigger){return;}
+					var schedule=trigger.closest('.ovtd-schedule');
+					var dialog=schedule?schedule.querySelector('.ovtd-trip-dialog'):null;
+					var tripIndex=trigger.dataset.ovtdTripTrigger||'';
+					var card=schedule?Array.prototype.find.call(schedule.querySelectorAll('.ovtd-mobile-card[data-ovtd-trip-card]'),function(item){return item.dataset.ovtdTripCard===tripIndex;}):null;
+					if(!dialog||!card){return;}
+					var content=dialog.querySelector('.ovtd-trip-dialog-content');
+					var detailCard=card.cloneNode(true);
+					content.replaceChildren(detailCard);
+					if(!dialog.open){dialog.showModal();}
+					loadTripComposition(detailCard,schedule);
+				});
+				window.addEventListener('beforeprint',function(){
+					var schedule=document.querySelector('.ovtd-schedule[data-analytics-product]');
+					if(schedule){trackEvent('schedule_print',scheduleParams(schedule));}
+				});
 				(function(){
 					var originalParent=null;
 					var originalSibling=null;

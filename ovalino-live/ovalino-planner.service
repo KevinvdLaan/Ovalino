@@ -1,0 +1,25 @@
+[Unit]
+Description=Ovalino journey planner
+After=network.target ovalino-live.service
+StartLimitIntervalSec=10min
+StartLimitBurst=2
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/ovalino-live
+StateDirectory=ovalino-live
+ExecStart=/opt/ovalino-live/venv/bin/python /opt/ovalino-live/planner_live.py
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+MemoryAccounting=true
+MemoryHigh=448M
+MemoryMax=512M
+MemorySwapMax=0
+OOMPolicy=kill
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

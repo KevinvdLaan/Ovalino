@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Ovalino OV Halte Importer
- * Description: Upload CHB-, PassengerStopAssignment- en NeTEx-bestanden en toon automatisch lijnen en bestemmingen per halte via shortcode.
- * Version: 1.6
+ * Description: Importeer CHB-, PassengerStopAssignment- en NeTEx-bestanden via upload of servermap en toon lijnen en bestemmingen per halte.
+ * Version: 1.7.28
  * Author: Kevin van der Laan
  * License: GPL-2.0-or-later
  */
@@ -12,35 +12,92 @@ if (!defined('ABSPATH')) {
 }
 
 class OV_Halte_Importer {
-	const VERSION = '1.6';
+	const VERSION = '1.7.28';
 	const OPTION_IMPORT_INFO = 'ovhi_import_info';
+	const OPTION_SERVER_IMPORT_JOB = 'ovhi_server_import_job';
+	const SERVER_IMPORT_STEP_LOCK = 'ovhi_server_import_step_lock';
 	const OPTION_LIVE_DELAY_SETTINGS = 'ovhi_live_delay_settings';
 	const OPTION_LIVE_DELAY_LAST_SYNC = 'ovhi_live_delay_last_sync';
+	const OPTION_TRAIN_COMPOSITION_SCHEMA_VERSION = 'ovhi_train_composition_schema_version';
+	const TRAIN_COMPOSITION_SCHEMA_VERSION = '1';
+	const OPTION_ROUTE_SHAPE_SCHEMA_VERSION = 'ovhi_route_shape_schema_version';
+	const ROUTE_SHAPE_SCHEMA_VERSION = '1';
 	const DELAY_RETENTION_SECONDS = 7200; // automatische cleanup voor realtime vertragingen (2 uur)
 	const NONCE_ACTION = 'ovhi_upload_datasets';
+	const NONCE_SERVER_IMPORT = 'ovhi_import_server_datasets';
 	const NONCE_REALTIME_IMPORT = 'ovhi_realtime_import';
 	const NONCE_SAVE_LIVE_SETTINGS = 'ovhi_save_live_delay_settings';
 	const FRONTEND_STYLE = 'ovhi-frontend';
+	const FRONTEND_SCRIPT = 'ovhi-frontend-script';
 	const FALLBACK_COLOR = '#861121';
 	private static $runtime_table_prefix = '';
 
 	public static function init() {
 		register_activation_hook(__FILE__, array(__CLASS__, 'activate'));
 		add_action('admin_menu', array(__CLASS__, 'admin_menu'));
+		add_action('admin_enqueue_scripts', array(__CLASS__, 'enqueue_server_import_progress'));
 		add_action('admin_post_ovhi_upload', array(__CLASS__, 'handle_upload'));
+		add_action('admin_post_ovhi_server_import', array(__CLASS__, 'handle_server_import'));
+		add_action('wp_ajax_ovhi_process_server_import_step', array(__CLASS__, 'ajax_process_server_import_step'));
 		add_action('admin_post_ovhi_realtime_upload', array(__CLASS__, 'handle_realtime_upload'));
 		add_action('admin_post_ovhi_save_live_settings', array(__CLASS__, 'handle_live_settings_save'));
 		add_action('admin_post_ovhi_manual_sync', array(__CLASS__, 'handle_manual_sync'));
+		add_action('admin_post_ovhi_test_ns_virtual_train', array(__CLASS__, 'handle_ns_virtual_train_test'));
+		add_action('rest_api_init', array(__CLASS__, 'register_ns_virtual_train_image_route'));
+		add_action('plugins_loaded', array(__CLASS__, 'maybe_upgrade_schema'));
 		add_action('template_redirect', array(__CLASS__, 'maybe_sync_remote_realtime_delays'));
 		add_action('ovhi_cron_sync_realtime_delays', array(__CLASS__, 'fetch_remote_realtime_delays'));
 		add_action('init', array(__CLASS__, 'handle_async_sync_request'));
 		add_filter('cron_schedules', array(__CLASS__, 'add_cron_intervals'));
 		add_shortcode('ov_halte', array(__CLASS__, 'render_shortcode_safely'));
+		add_action('admin_init', array(__CLASS__, 'maybe_cleanup_legacy_db_transients'));
 	}
 
 	public static function activate() {
 		self::create_tables();
 		self::migrate_tables();
+		self::mark_train_composition_schema_current();
+		self::mark_route_shape_schema_current();
+	}
+
+	public static function maybe_upgrade_schema() {
+		$train_table = self::table('train_compositions');
+		if (get_option(self::OPTION_TRAIN_COMPOSITION_SCHEMA_VERSION) !== self::TRAIN_COMPOSITION_SCHEMA_VERSION
+			|| !self::table_exists($train_table)) {
+			self::create_train_compositions_table();
+			self::mark_train_composition_schema_current();
+		}
+
+		$route_shape_table = self::table('route_shapes');
+		if (get_option(self::OPTION_ROUTE_SHAPE_SCHEMA_VERSION) !== self::ROUTE_SHAPE_SCHEMA_VERSION
+			|| !self::table_exists($route_shape_table)) {
+			self::create_route_shape_table();
+			self::mark_route_shape_schema_current();
+		}
+	}
+
+	private static function mark_train_composition_schema_current() {
+		global $wpdb;
+		$table = self::table('train_compositions');
+		$table_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+		if ($table_exists !== $table) {
+			error_log('OV Halte Importer: tabel voor treinsamenstellingen kon niet worden aangemaakt.');
+			return;
+		}
+
+		update_option(self::OPTION_TRAIN_COMPOSITION_SCHEMA_VERSION, self::TRAIN_COMPOSITION_SCHEMA_VERSION, false);
+	}
+
+	private static function mark_route_shape_schema_current() {
+		global $wpdb;
+		$table = self::table('route_shapes');
+		$table_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+		if ($table_exists !== $table) {
+			error_log('OV Halte Importer: tabel voor routelijnen kon niet worden aangemaakt.');
+			return;
+		}
+
+		update_option(self::OPTION_ROUTE_SHAPE_SCHEMA_VERSION, self::ROUTE_SHAPE_SCHEMA_VERSION, false);
 	}
 
 	private static function table($suffix) {
@@ -114,7 +171,7 @@ class OV_Halte_Importer {
 	}
 
 	private static function get_table_suffixes() {
-		return array('stopplaces', 'quays', 'scheduled_stops', 'assignments', 'lines', 'stop_lines', 'stop_line_patterns', 'availability', 'journeys', 'stop_offsets', 'notices', 'notice_assignments');
+		return array('stopplaces', 'quays', 'scheduled_stops', 'assignments', 'lines', 'stop_lines', 'stop_line_patterns', 'availability', 'journeys', 'stop_offsets', 'route_shapes', 'notices', 'notice_assignments');
 	}
 
 	private static function drop_tables_for_prefix($prefix) {
@@ -311,6 +368,8 @@ class OV_Halte_Importer {
 			KEY line_ref_dir (line_ref, direction_type)
 		) $charset;";
 
+		$sql[] = self::route_shape_table_sql($charset);
+
 		$sql[] = "CREATE TABLE " . self::table('realtime_delays') . " (
 			journey_ref varchar(120) NOT NULL default '',
 			stop_code varchar(100) NOT NULL default '',
@@ -331,7 +390,9 @@ class OV_Halte_Importer {
 			KEY stop_code (stop_code),
 			KEY service_date (service_date)
 		) $charset;";
-		
+
+		$sql[] = self::train_compositions_table_sql($charset);
+
 		$sql[] = "CREATE TABLE " . self::table('notices') . " (
 			notice_id varchar(100) NOT NULL,
 			notice_text text NOT NULL,
@@ -352,6 +413,48 @@ class OV_Halte_Importer {
 		foreach ($sql as $statement) {
 			dbDelta($statement);
 		}
+	}
+
+	private static function create_route_shape_table() {
+		global $wpdb;
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		dbDelta(self::route_shape_table_sql($wpdb->get_charset_collate()));
+	}
+
+	private static function create_train_compositions_table() {
+		global $wpdb;
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		dbDelta(self::train_compositions_table_sql($wpdb->get_charset_collate()));
+	}
+
+	private static function route_shape_table_sql($charset) {
+		return "CREATE TABLE " . self::table('route_shapes') . " (
+			route_ref varchar(191) NOT NULL,
+			line_ref varchar(100) NOT NULL default '',
+			direction_type varchar(20) NOT NULL default '',
+			transport_mode varchar(20) NOT NULL default 'bus',
+			min_lat decimal(9, 6) NOT NULL default 0,
+			max_lat decimal(9, 6) NOT NULL default 0,
+			min_lon decimal(9, 6) NOT NULL default 0,
+			max_lon decimal(9, 6) NOT NULL default 0,
+			geometry_json longtext NOT NULL,
+			PRIMARY KEY  (route_ref),
+			KEY line_direction (line_ref, direction_type),
+			KEY min_lat (min_lat),
+			KEY min_lon (min_lon)
+		) $charset;";
+	}
+
+	private static function train_compositions_table_sql($charset) {
+		return "CREATE TABLE " . self::table('train_compositions') . " (
+			service_date varchar(10) NOT NULL,
+			train_number varchar(20) NOT NULL,
+			station_code varchar(100) NOT NULL default '',
+			composition_json text NOT NULL,
+			updated_at datetime NOT NULL default CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			PRIMARY KEY  (service_date, train_number, station_code),
+			KEY board_lookup (service_date, station_code, train_number)
+		) $charset;";
 	}
 
 	private static function migrate_tables() {
@@ -494,6 +597,21 @@ class OV_Halte_Importer {
 		remove_submenu_page('ovalino-menu', 'ovalino-menu');
 	}
 
+	public static function enqueue_server_import_progress($hook_suffix) {
+		if (!current_user_can('manage_options')) {
+			return;
+		}
+		$job = get_option(self::OPTION_SERVER_IMPORT_JOB, array());
+		if (!is_array($job) || !isset($job['status']) || $job['status'] !== 'running') {
+			return;
+		}
+
+		$handle = 'ovhi-server-import-progress';
+		wp_register_script($handle, false, array(), self::VERSION, true);
+		wp_enqueue_script($handle);
+		wp_add_inline_script($handle, "(function(){function start(){var panel=document.getElementById('ovhi-server-import-progress');if(!panel){return;}var message=panel.querySelector('.ovhi-server-import-message');var progress=panel.querySelector('.ovhi-server-import-progress');function step(){var body=new URLSearchParams({action:'ovhi_process_server_import_step',_ajax_nonce:panel.getAttribute('data-nonce')});fetch(panel.getAttribute('data-ajax-url'),{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8'},body:body.toString()}).then(function(response){return response.json().catch(function(){throw new Error('HTTP '+response.status);});}).then(function(payload){if(!payload.success){throw new Error(payload.data&&payload.data.message?payload.data.message:'De importstap is mislukt.');}var result=payload.data;if(message){message.textContent=result.message||'Importstap verwerkt...';}if(progress){progress.max=result.totalSteps||1;progress.value=result.completedSteps||0;}if(result.busy){window.setTimeout(step,result.retryAfter||3000);return;}if(result.status==='complete'){window.location.href=panel.getAttribute('data-complete-url');return;}window.setTimeout(step,200);}).catch(function(error){panel.classList.remove('notice-info');panel.classList.add('notice-error');if(message){message.textContent='De server heeft geen geldige respons gegeven. Herlaad deze pagina om de importstatus opnieuw op te vragen. ('+error.message+')';}});}step();}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',start);}else{start();}})();");
+	}
+
 	public static function render_admin_page() {
 		global $wpdb;
 
@@ -507,7 +625,16 @@ class OV_Halte_Importer {
 		$debug_counts = self::get_debug_counts();
 		$notice = isset($_GET['ovhi_notice']) ? sanitize_text_field(wp_unslash($_GET['ovhi_notice'])) : '';
 		$message = isset($_GET['ovhi_message']) ? sanitize_text_field(rawurldecode(wp_unslash($_GET['ovhi_message']))) : '';
+		$server_import_job = get_option(self::OPTION_SERVER_IMPORT_JOB, array());
+		$server_import_running = is_array($server_import_job) && isset($server_import_job['status']) && $server_import_job['status'] === 'running';
 		$logo_url = plugins_url('ovalinologo.png', __FILE__);
+		$server_import_error = '';
+		try {
+			$server_import_files = self::get_server_import_files();
+		} catch (RuntimeException $exception) {
+			$server_import_files = array('chb' => array(), 'psa' => array(), 'netex' => array());
+			$server_import_error = $exception->getMessage();
+		}
 		?>
 		<div class="wrap">
 			<div style="display:flex; align-items:center; gap: 20px; margin-bottom: 20px; margin-top: 10px;">
@@ -517,16 +644,68 @@ class OV_Halte_Importer {
 
 			<?php if ($notice === 'success') : ?>
 				<div class="notice notice-success"><p>Import voltooid. Oude datasets zijn volledig verwijderd en vervangen.</p></div>
+			<?php elseif ($notice === 'server_import_started') : ?>
+				<div class="notice notice-info"><p>De serverimport wordt nu in stappen uitgevoerd. Laat deze pagina open of kom later terug om de voortgang te bekijken.</p></div>
 			<?php elseif ($notice === 'error') : ?>
 				<div class="notice notice-error"><p><?php echo $message ? esc_html($message) : 'De import is mislukt. Controleer de bestanden en probeer opnieuw.'; ?></p></div>
 			<?php elseif ($notice === 'live_settings_saved') : ?>
 				<div class="notice notice-success"><p>Ovalino Live-instellingen opgeslagen.</p></div>
 			<?php elseif ($notice === 'manual_sync_complete') : ?>
 				<div class="notice notice-success"><p><?php echo esc_html($message); ?></p></div>
+			<?php elseif ($notice === 'ns_api_test_success') : ?>
+				<div class="notice notice-success"><p><?php echo esc_html($message); ?></p></div>
+			<?php elseif ($notice === 'ns_api_test_warning') : ?>
+				<div class="notice notice-warning"><p><?php echo esc_html($message); ?></p></div>
 			<?php endif; ?>
 
 			<p>Upload hier de drie benodigde bronbestanden. Bij elke nieuwe import worden oude datasetbestanden direct verwijderd.</p>
 			<p>Het NeTEx-veld accepteert meerdere bestanden tegelijk.</p>
+
+			<h2>Importeren vanaf de server (SFTP)</h2>
+			<p>Plaats de bestanden via SFTP in <code><?php echo esc_html(self::server_import_dir()); ?></code>. De importer gebruikt precies één <code>ExportCHB*.xml</code> (eventueel <code>.gz</code>), één <code>PassengerStopAssignmentExportCHB*.xml</code> (eventueel <code>.gz</code>) en alle <code>NeTEx*.xml</code>-bestanden (eventueel <code>.gz</code>) in deze map. Verwijder oude bestanden voordat je een nieuwe set uploadt.</p>
+			<?php if ($server_import_error !== '') : ?>
+				<div class="notice notice-error inline"><p><?php echo esc_html($server_import_error); ?></p></div>
+			<?php else : ?>
+				<p>
+					Gevonden: ExportCHB <?php echo esc_html((string) count($server_import_files['chb'])); ?>,
+					PassengerStopAssignment <?php echo esc_html((string) count($server_import_files['psa'])); ?>,
+					NeTEx <?php echo esc_html((string) count($server_import_files['netex'])); ?>.
+				</p>
+				<?php if ($server_import_running) : ?>
+					<div id="ovhi-server-import-progress"
+						class="notice notice-info inline"
+						data-ajax-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
+						data-nonce="<?php echo esc_attr(wp_create_nonce('ovhi_server_import_progress')); ?>"
+						data-complete-url="<?php echo esc_url(add_query_arg(array('page' => 'ov-halte-importer', 'ovhi_notice' => 'success'), admin_url('admin.php'))); ?>">
+						<p><strong>Serverimport bezig</strong></p>
+						<p class="ovhi-server-import-message"><?php echo esc_html(isset($server_import_job['message']) ? $server_import_job['message'] : 'Import voorbereiden...'); ?></p>
+						<progress class="ovhi-server-import-progress" max="<?php echo esc_attr((string) max(1, isset($server_import_job['total_steps']) ? (int) $server_import_job['total_steps'] : 1)); ?>" value="<?php echo esc_attr((string) (isset($server_import_job['completed_steps']) ? (int) $server_import_job['completed_steps'] : 0)); ?>"></progress>
+					</div>
+				<?php elseif (is_array($server_import_job) && isset($server_import_job['status']) && $server_import_job['status'] === 'error') : ?>
+					<div class="notice notice-error inline"><p><?php echo esc_html(isset($server_import_job['error']) ? $server_import_job['error'] : 'De serverimport is mislukt.'); ?></p></div>
+				<?php endif; ?>
+				<?php if (!empty($server_import_files['chb']) || !empty($server_import_files['psa']) || !empty($server_import_files['netex'])) : ?>
+					<ul>
+						<?php foreach (array_merge($server_import_files['chb'], $server_import_files['psa'], $server_import_files['netex']) as $server_file) : ?>
+							<li><code><?php echo esc_html($server_file); ?></code></li>
+						<?php endforeach; ?>
+					</ul>
+				<?php endif; ?>
+				<form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+					<input type="hidden" name="action" value="ovhi_server_import" />
+					<?php wp_nonce_field(self::NONCE_SERVER_IMPORT); ?>
+					<?php submit_button(
+						'Serverbestanden importeren',
+						'secondary',
+						'submit',
+						false,
+						count($server_import_files['chb']) !== 1 || count($server_import_files['psa']) !== 1 || empty($server_import_files['netex'])
+							|| $server_import_running
+							? 'disabled="disabled"'
+							: ''
+					); ?>
+				</form>
+			<?php endif; ?>
 
 			<form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" enctype="multipart/form-data">
 				<input type="hidden" name="action" value="ovhi_upload" />
@@ -545,7 +724,13 @@ class OV_Halte_Importer {
 						<td><input type="file" id="ovhi_netex_file" name="ovhi_netex_file[]" accept=".xml,.gz,.xml.gz" multiple required /></td>
 					</tr>
 				</table>
-				<?php submit_button('Datasets uploaden en importeren'); ?>
+				<?php submit_button(
+					'Datasets uploaden en importeren',
+					'primary',
+					'submit',
+					true,
+					$server_import_running ? 'disabled="disabled"' : ''
+				); ?>
 			</form>
 
 			<?php if (!empty($info)) : ?>
@@ -583,6 +768,10 @@ class OV_Halte_Importer {
 						<tr>
 							<td><strong>Halte-lijn patronen</strong></td>
 							<td><?php echo isset($info['counts']['stop_line_patterns']) ? esc_html((string) $info['counts']['stop_line_patterns']) : '0'; ?></td>
+						</tr>
+						<tr>
+							<td><strong>Routelijnen</strong></td>
+							<td><?php echo isset($info['counts']['route_shapes']) ? esc_html((string) $info['counts']['route_shapes']) : '0'; ?></td>
 						</tr>
 						<tr>
 							<td><strong>Ritten</strong></td>
@@ -662,9 +851,9 @@ class OV_Halte_Importer {
 				</tbody>
 			</table>
 
-			<h2>Ovalino Live / automatische vertragingen</h2>
+			<h2>Realtime koppelingen</h2>
 			<?php $live_settings = self::get_live_delay_settings(); ?>
-			<p>Configureer hier de automatische WordPress-koppeling naar je Ovalino Live VPS. Wanneer deze optie ingeschakeld is, controleert WordPress de VPS op elke frontendweergave (maximaal eenmaal per ingestelde interval) en slaat vertragingen op in de realtimevertragingstabel.</p>
+			<p>Stel hier Ovalino Live in voor actuele vertragingen en NS Virtual Train voor treintype- en samenstellingsafbeeldingen. De NS-koppeling werkt alleen met een actieve Virtual Train API-sleutel.</p>
 			<p><strong>Opmerking:</strong> realtime vertragingen ouder dan 1 uur worden automatisch uit de tabel verwijderd.</p>
 			<form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
 				<input type="hidden" name="action" value="ovhi_save_live_settings" />
@@ -683,18 +872,26 @@ class OV_Halte_Importer {
 						<td><input type="text" id="ovhi_live_auth_token" name="ovhi_live_auth_token" class="regular-text" value="<?php echo esc_attr($live_settings['auth_token']); ?>" placeholder="Optioneel" /></td>
 					</tr>
 					<tr>
+						<th scope="row"><label for="ovhi_ns_virtual_train_api_key">NS API-sleutel (Virtual Train / SpoorKaart)</label></th>
+						<td>
+							<input type="password" id="ovhi_ns_virtual_train_api_key" name="ovhi_ns_virtual_train_api_key" class="regular-text" value="" autocomplete="new-password" placeholder="<?php echo !empty($live_settings['ns_virtual_train_api_key']) ? 'Al ingesteld; leeg laten om te behouden' : 'Ocp-Apim-Subscription-Key'; ?>" />
+							<label style="display:block;margin-top:6px;"><input type="checkbox" name="ovhi_clear_ns_virtual_train_api_key" value="1" /> Verwijder opgeslagen sleutel</label>
+							<p class="description">De sleutel wordt alleen server-side gebruikt voor treininfo, afbeeldingen en treinroutegeometrie op Ovalino Map; hij komt niet in de pagina of afbeeldings-URL terecht. SpoorKaart-routes vereisen toegang tot de NS SpoorKaart-API in het abonnement. <?php echo !empty($live_settings['ns_virtual_train_api_key']) ? 'Er staat momenteel een sleutel ingesteld.' : 'Na het opslaan en invullen kan de NS-treintekening worden opgehaald.'; ?></p>
+						</td>
+					</tr>
+					<tr>
 						<th scope="row"><label for="ovhi_live_timeout_seconds">Timeout (seconden)</label></th>
 						<td><input type="number" id="ovhi_live_timeout_seconds" name="ovhi_live_timeout_seconds" min="1" max="30" value="<?php echo esc_attr($live_settings['timeout_seconds']); ?>" /></td>
 					</tr>
 					<tr>
 						<th scope="row"><label for="ovhi_live_poll_interval_seconds">Synchronisatie-interval</label></th>
-						<td><input type="number" id="ovhi_live_poll_interval_seconds" name="ovhi_live_poll_interval_seconds" min="10" max="3600" value="<?php echo esc_attr($live_settings['poll_interval_seconds']); ?>" /> seconden (maximaal 1 HTTP-oproep per interval)</td>
+						<td><input type="number" id="ovhi_live_poll_interval_seconds" name="ovhi_live_poll_interval_seconds" min="10" max="3600" value="<?php echo esc_attr($live_settings['poll_interval_seconds']); ?>" /> seconden</td>
 					</tr>
 					<tr>
 						<th scope="row"><label for="ovhi_infoplus_cancel_codes">InfoPlus annuleringscodes</label></th>
 						<td>
 							<input type="text" id="ovhi_infoplus_cancel_codes" name="ovhi_infoplus_cancel_codes" class="regular-text" value="<?php echo esc_attr(implode(', ', (array) $live_settings['infoplus_cancel_codes'])); ?>" />
-							<p class="description">Komma-gescheiden lijst met numerieke InfoPlus-statuscodes die als annulering moeten worden geïnterpreteerd (bv. 25,32,39,44). Deze instellingen worden ook naar de daemon geschreven.</p>
+						<p class="description">Komma-gescheiden lijst met codes voor een volledig vervallen stationstop. WT 32 (vervallen vertrek), WT 39 (vervallen aankomst), WT 34 (ritverkorting) en WT 30 (stopgedrag) worden apart verwerkt en gelden niet als een volledig vervallen stop.</p>
 						</td>
 					</tr>
 					<tr>
@@ -710,7 +907,28 @@ class OV_Halte_Importer {
 			<form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-top: -10px; margin-bottom: 20px;">
 				<input type="hidden" name="action" value="ovhi_manual_sync" />
 				<?php wp_nonce_field('ovhi_manual_sync_action'); ?>
-				<button type="submit" class="button button-secondary">Nu synchroniseren (Handmatig testen)</button>
+				<button type="submit" class="button button-secondary">Ovalino Live nu synchroniseren</button>
+			</form>
+			<h3>NS Virtual Train API testen</h3>
+			<p>Sla eerst de NS API-sleutel hierboven op. Vul daarna een treinnummer, NS-stationcode (bijvoorbeeld <code>Gn</code>) en de geplande datum en tijd bij die halte in. De test gebruikt dezelfde aanvraag als de vertrektijdenweergave en controleert ook of een tekening wordt opgehaald.</p>
+			<form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+				<input type="hidden" name="action" value="ovhi_test_ns_virtual_train" />
+				<?php wp_nonce_field('ovhi_test_ns_virtual_train_action'); ?>
+				<table class="form-table" role="presentation">
+					<tr>
+						<th scope="row"><label for="ovhi_test_train_number">Treinnummer</label></th>
+						<td><input type="text" id="ovhi_test_train_number" name="ovhi_test_train_number" inputmode="numeric" pattern="[0-9]+" required /></td>
+					</tr>
+					<tr>
+						<th scope="row"><label for="ovhi_test_station_code">NS-stationcode</label></th>
+						<td><input type="text" id="ovhi_test_station_code" name="ovhi_test_station_code" maxlength="12" placeholder="Gn" required /></td>
+					</tr>
+					<tr>
+						<th scope="row"><label for="ovhi_test_datetime">Geplande datum en tijd</label></th>
+						<td><input type="datetime-local" id="ovhi_test_datetime" name="ovhi_test_datetime" value="<?php echo esc_attr(current_datetime()->format('Y-m-d\\TH:i')); ?>" required /></td>
+					</tr>
+				</table>
+				<?php submit_button('NS Virtual Train nu testen', 'secondary'); ?>
 			</form>
 
 			<hr />
@@ -764,6 +982,10 @@ class OV_Halte_Importer {
 		wp_raise_memory_limit('admin');
 
 		check_admin_referer(self::NONCE_ACTION);
+		$current_job = get_option(self::OPTION_SERVER_IMPORT_JOB, array());
+		if (is_array($current_job) && isset($current_job['status']) && $current_job['status'] === 'running') {
+			self::redirect_admin('error', 'Wacht tot de serverimport is afgerond voordat je een andere dataset importeert.');
+		}
 
 		$required_files = array(
 			'ovhi_chb_file'   => 'chb',
@@ -781,14 +1003,10 @@ class OV_Halte_Importer {
 			}
 		}
 
-		require_once ABSPATH . 'wp-admin/includes/file.php';
-
 		$temp_dir = trailingslashit(self::dataset_dir()) . 'tmp-' . gmdate('YmdHis') . '-' . wp_generate_password(8, false, false);
 		if (!wp_mkdir_p($temp_dir) && !is_dir($temp_dir)) {
 			wp_die(esc_html__('Kon tijdelijke uploadmap niet aanmaken.', 'ovhi'));
 		}
-		$stage_prefix = 'stage_' . wp_generate_password(10, false, false);
-
 		$saved_files = array(
 			'chb' => '',
 			'psa' => '',
@@ -828,6 +1046,233 @@ class OV_Halte_Importer {
 				}
 			}
 
+		} catch (Throwable $exception) {
+			self::cleanup_import_workspace($temp_dir);
+			self::redirect_admin('error', $exception->getMessage());
+		}
+
+		self::import_datasets($saved_files, $temp_dir);
+	}
+
+	public static function handle_server_import() {
+		if (!current_user_can('manage_options')) {
+			wp_die(esc_html__('Je hebt geen rechten om dit uit te voeren.', 'ovhi'));
+		}
+
+		check_admin_referer(self::NONCE_SERVER_IMPORT);
+		$current_job = get_option(self::OPTION_SERVER_IMPORT_JOB, array());
+		if (is_array($current_job) && isset($current_job['status']) && $current_job['status'] === 'running') {
+			self::redirect_admin('error', 'Er wordt al een serverimport uitgevoerd.');
+		}
+
+		try {
+			$files = self::get_server_import_files();
+			if (count($files['chb']) !== 1 || count($files['psa']) !== 1 || empty($files['netex'])) {
+				throw new RuntimeException('Zet precies één ExportCHB-bestand, één PassengerStopAssignmentExportCHB-bestand en minimaal één NeTEx-bestand in de SFTP-map.');
+			}
+
+			$server_files = array(
+				'chb' => $files['chb'][0],
+				'psa' => $files['psa'][0],
+				'netex' => array_values($files['netex']),
+			);
+			foreach (array_merge(array($server_files['chb'], $server_files['psa']), $server_files['netex']) as $filename) {
+				self::get_server_import_file_path($filename);
+			}
+
+			$job = array(
+				'job_id' => wp_generate_password(20, false, false),
+				'status' => 'running',
+				'phase' => 'prepare',
+				'stage_prefix' => 'stage_' . wp_generate_password(10, false, false),
+				'files' => $server_files,
+				'netex_index' => 0,
+				'completed_steps' => 0,
+				'total_steps' => count($server_files['netex']) + 3,
+				'counts' => array(
+					'stopplaces' => 0,
+					'quays' => 0,
+					'lines' => 0,
+					'bus_lines' => 0,
+					'boat_lines' => 0,
+					'stop_lines' => 0,
+					'stop_line_patterns' => 0,
+					'journeys' => 0,
+					'stop_offsets' => 0,
+					'route_shapes' => 0,
+					'notices' => 0,
+					'notice_assignments' => 0,
+				),
+				'message' => 'Import wordt voorbereid...',
+				'started_at' => current_time('mysql'),
+			);
+			update_option(self::OPTION_SERVER_IMPORT_JOB, $job, false);
+		} catch (RuntimeException $exception) {
+			self::redirect_admin('error', $exception->getMessage());
+		}
+
+		wp_safe_redirect(add_query_arg(
+			array(
+				'page' => 'ov-halte-importer',
+				'ovhi_notice' => 'server_import_started',
+			),
+			admin_url('admin.php')
+		));
+		exit;
+	}
+
+	public static function ajax_process_server_import_step() {
+		if (!current_user_can('manage_options')) {
+			wp_send_json_error(array('message' => 'Je hebt geen rechten om dit uit te voeren.'), 403);
+		}
+		check_ajax_referer('ovhi_server_import_progress');
+
+		$job = get_option(self::OPTION_SERVER_IMPORT_JOB, array());
+		if (!is_array($job) || !isset($job['status'], $job['job_id'], $job['phase'], $job['stage_prefix'], $job['files'], $job['counts'])
+			|| $job['status'] !== 'running') {
+			wp_send_json_error(array('message' => 'Er is geen actieve serverimport gevonden.'), 400);
+		}
+
+		$lock = get_option(self::SERVER_IMPORT_STEP_LOCK, false);
+		if (is_array($lock) && isset($lock['job_id'], $lock['locked_at'])
+			&& $lock['job_id'] === $job['job_id'] && time() - (int) $lock['locked_at'] < 300) {
+			wp_send_json_success(array(
+				'status' => 'running',
+				'busy' => true,
+				'retryAfter' => 3000,
+				'message' => isset($job['message']) ? $job['message'] : 'Een importstap wordt al verwerkt...',
+			));
+		}
+		if ($lock !== false) {
+			delete_option(self::SERVER_IMPORT_STEP_LOCK);
+		}
+		$lock_data = array(
+			'job_id' => $job['job_id'],
+			'locked_at' => time(),
+		);
+		if (!add_option(self::SERVER_IMPORT_STEP_LOCK, $lock_data, '', false)) {
+			wp_send_json_success(array(
+				'status' => 'running',
+				'busy' => true,
+				'retryAfter' => 3000,
+				'message' => isset($job['message']) ? $job['message'] : 'Een importstap wordt al verwerkt...',
+			));
+		}
+
+		$error_message = '';
+		try {
+			$response = self::run_server_import_step($job);
+			update_option(self::OPTION_SERVER_IMPORT_JOB, $job, false);
+		} catch (Throwable $exception) {
+			self::cleanup_import_workspace('', isset($job['stage_prefix']) ? $job['stage_prefix'] : '');
+			$job['status'] = 'error';
+			$job['error'] = $exception->getMessage();
+			$job['message'] = 'De serverimport is mislukt.';
+			update_option(self::OPTION_SERVER_IMPORT_JOB, $job, false);
+			$error_message = $exception->getMessage();
+		}
+		self::clear_runtime_table_prefix();
+		delete_option(self::SERVER_IMPORT_STEP_LOCK);
+
+		if ($error_message !== '') {
+			wp_send_json_error(array('message' => $error_message), 500);
+		}
+		wp_send_json_success($response);
+	}
+
+	private static function run_server_import_step(array &$job) {
+		@set_time_limit(0);
+		wp_raise_memory_limit('admin');
+		self::set_runtime_table_prefix($job['stage_prefix']);
+
+		if ($job['phase'] === 'prepare') {
+			self::drop_tables_for_prefix($job['stage_prefix']);
+			self::create_tables();
+			self::import_psa(self::get_server_import_file_path($job['files']['psa']));
+			$job['phase'] = 'netex';
+			$job['completed_steps'] = 1;
+			$job['message'] = 'PassengerStopAssignment verwerkt; NeTEx-import start...';
+		} elseif ($job['phase'] === 'netex') {
+			$index = (int) $job['netex_index'];
+			$filename = isset($job['files']['netex'][$index]) ? $job['files']['netex'][$index] : '';
+			if ($filename === '') {
+				throw new RuntimeException('De volgende NeTEx-bestandsnaam ontbreekt in de importstatus.');
+			}
+			$file_counts = self::import_netex_file(self::get_server_import_file_path($filename), 'f' . $index . '_');
+			foreach (array('lines', 'bus_lines', 'boat_lines', 'stop_lines', 'stop_line_patterns', 'journeys', 'stop_offsets', 'route_shapes', 'notices', 'notice_assignments') as $key) {
+				if (isset($file_counts[$key])) {
+					$job['counts'][$key] += (int) $file_counts[$key];
+				}
+			}
+			$job['netex_index'] = $index + 1;
+			$job['completed_steps'] = 1 + $job['netex_index'];
+			if ($job['netex_index'] >= count($job['files']['netex'])) {
+				$job['phase'] = 'chb';
+				$job['message'] = 'Alle NeTEx-bestanden verwerkt; haltebestanden worden verwerkt...';
+			} else {
+				$job['message'] = sprintf(
+					'NeTEx-bestand %1$d van %2$d verwerkt: %3$s',
+					$job['netex_index'],
+					count($job['files']['netex']),
+					wp_basename($filename)
+				);
+			}
+		} elseif ($job['phase'] === 'chb') {
+			$required_quays = self::get_assigned_quay_codes();
+			$chb_counts = self::import_chb(self::get_server_import_file_path($job['files']['chb']), $required_quays);
+			$job['counts'] = array_merge($job['counts'], $chb_counts);
+			$job['phase'] = 'finalize';
+			$job['completed_steps'] = 2 + count($job['files']['netex']);
+			$job['message'] = 'Haltebestanden verwerkt; nieuwe dataset wordt afgerond...';
+		} elseif ($job['phase'] === 'finalize') {
+			$stage_stopplaces = self::table_for_prefix('stopplaces', $job['stage_prefix']);
+			if (self::table_exists($stage_stopplaces)) {
+				self::swap_tables_from_prefix($job['stage_prefix']);
+			} elseif (!self::table_exists(self::table_for_prefix('stopplaces'))) {
+				throw new RuntimeException('De tijdelijke importtabellen ontbreken bij het afronden.');
+			}
+			self::clear_runtime_table_prefix();
+			update_option(
+				self::OPTION_IMPORT_INFO,
+				array(
+					'imported_at' => current_time('mysql'),
+					'files' => array_merge(
+						array($job['files']['chb'], $job['files']['psa']),
+						$job['files']['netex']
+					),
+					'counts' => $job['counts'],
+				),
+				false
+			);
+			$job['status'] = 'complete';
+			$job['completed_steps'] = $job['total_steps'];
+			$job['message'] = 'Import voltooid.';
+		} else {
+			throw new RuntimeException('Onbekende fase in de serverimport.');
+		}
+
+		return array(
+			'status' => $job['status'],
+			'completedSteps' => (int) $job['completed_steps'],
+			'totalSteps' => (int) $job['total_steps'],
+			'message' => $job['message'],
+		);
+	}
+
+	private static function get_server_import_file_path($filename) {
+		$directory = realpath(self::server_import_dir());
+		$path = $directory ? realpath(trailingslashit($directory) . wp_basename($filename)) : false;
+		$directory_prefix = $directory ? rtrim(str_replace('\\', '/', $directory), '/') . '/' : '';
+		$normalized_path = $path ? str_replace('\\', '/', $path) : '';
+		if (!$directory || !$path || strpos($normalized_path, $directory_prefix) !== 0 || !is_file($path) || !is_readable($path)) {
+			throw new RuntimeException('Serverbestand is niet leesbaar: ' . wp_basename($filename));
+		}
+		return $path;
+	}
+
+	private static function import_datasets(array $saved_files, $temp_dir = '') {
+		$stage_prefix = 'stage_' . wp_generate_password(10, false, false);
+		try {
 			self::set_runtime_table_prefix($stage_prefix);
 			self::drop_tables_for_prefix($stage_prefix);
 			self::create_tables();
@@ -842,6 +1287,7 @@ class OV_Halte_Importer {
 				'stop_line_patterns' => 0,
 				'journeys' => 0,
 				'stop_offsets' => 0,
+				'route_shapes' => 0,
 			);
 
 			self::import_psa($saved_files['psa']);
@@ -855,6 +1301,7 @@ class OV_Halte_Importer {
 			$counts['stop_line_patterns'] = $netex_counts['stop_line_patterns'];
 			$counts['journeys'] = $netex_counts['journeys'];
 			$counts['stop_offsets'] = $netex_counts['stop_offsets'];
+			$counts['route_shapes'] = $netex_counts['route_shapes'];
 			$counts['notices'] = $netex_counts['notices'];
 			$counts['notice_assignments'] = $netex_counts['notice_assignments'];
 
@@ -874,7 +1321,7 @@ class OV_Halte_Importer {
 				false
 			);
 
-			if (is_dir($temp_dir)) {
+			if ($temp_dir !== '' && is_dir($temp_dir)) {
 				self::delete_directory($temp_dir);
 			}
 		} catch (Throwable $exception) {
@@ -963,7 +1410,7 @@ class OV_Halte_Importer {
 
 		// If the current layer looks like a single realtime record object, return
 		// it as a single-item array so it can still be parsed.
-		$journey_fields = array('journey_ref', 'journeyRef', 'journey', 'journey_id', 'journeyId', 'trip_id', 'tripId', 'trip', 'tripRef', 'tripref', 'train_id', 'trainId', 'trainid', 'ritid');
+		$journey_fields = array('journey_ref', 'journeyRef', 'journey', 'journey_id', 'journeyId', 'trip_id', 'tripId', 'trip', 'tripRef', 'tripref', 'train_id', 'trainId', 'trainid', 'ritid', 'train_number', 'trainNumber', 'treinnummer');
 		$stop_code_fields = array('stop_code', 'stopCode', 'stop', 'stop_id', 'stopId', 'station_code', 'stationCode', 'halte_code', 'haltecode', 'quay_code', 'quayCode', 'user_stop_code', 'userStopCode', 'stop_point_ref', 'stopPointRef', 'stopPointCode', 'stop_point_code', 'stopplace_code');
 		if (self::get_realtime_field_value($data, $journey_fields) !== null && self::get_realtime_field_value($data, $stop_code_fields) !== null) {
 			return array($data);
@@ -1091,6 +1538,11 @@ class OV_Halte_Importer {
 			if ($journey_ref_value !== null && trim((string) $journey_ref_value) !== '') {
 				$journey_ref = trim((string) $journey_ref_value);
 			}
+			$actual_train_number_value = self::get_realtime_field_value($item, array('train_number', 'trainNumber', 'treinnummer', 'TreinNummer'));
+			$actual_train_number = $actual_train_number_value !== null ? trim((string) $actual_train_number_value) : '';
+			if ($journey_ref === '' && $actual_train_number !== '') {
+				$journey_ref = $actual_train_number;
+			}
 
 			$stop_code_value = self::get_realtime_field_value($item, $field_candidates['stop_code']);
 			if ($stop_code_value !== null && trim((string) $stop_code_value) !== '') {
@@ -1170,10 +1622,17 @@ class OV_Halte_Importer {
 				}
 			}
 			if (empty($info_cancel_codes)) {
-				$info_cancel_codes = array(25, 32, 34, 39, 44);
+				// 32 and 39 cancel one event at a station (departure or arrival).
+				// 34 describes a shortened journey. None of these means that the
+				// complete station call is cancelled.
+				$info_cancel_codes = array(25, 44);
 			}
+			// Older installations saved the former defaults. These are event or
+			// route change types, not whole-stop cancellation codes.
+			$info_cancel_codes = array_values(array_diff($info_cancel_codes, array(30, 32, 34, 39)));
 
 			$is_cancel_field = null;
+			$cancellation_code = null;
 			foreach ($field_candidates['is_cancelled'] as $field) {
 				$cancel_value = self::get_realtime_field_value($item, array($field));
 				if ($cancel_value !== null) {
@@ -1184,6 +1643,9 @@ class OV_Halte_Importer {
 							$is_cancelled = self::normalize_boolean_value($raw_val);
 						} elseif (in_array($code, $info_cancel_codes, true)) {
 							$is_cancelled = true;
+							$cancellation_code = $code;
+						} elseif (in_array($code, array(32, 39), true)) {
+							$cancellation_code = $code;
 						}
 					} else {
 						$is_cancelled = self::normalize_boolean_value($raw_val);
@@ -1226,13 +1688,60 @@ class OV_Halte_Importer {
 				$change_type = (int) trim((string) $change_type_val);
 			}
 
+			// Keep arrival and departure cancellation separate. InfoPlus WT=32
+			// means the departure is cancelled; WT=39 means the arrival is
+			// cancelled. Treating either as a cancelled station call incorrectly
+			// marks a train that still runs through that station as "Rijdt niet".
+			$arrival_cancelled = null;
+			$departure_cancelled = null;
+			$arrival_cancelled_value = self::get_realtime_field_value($item, array('arrival_cancelled', 'arrivalCancelled', 'aankomst_vervallen', 'aankomstVervallen', 'arrivalCanceled'));
+			if ($arrival_cancelled_value !== null) {
+				$arrival_cancelled = self::normalize_boolean_value($arrival_cancelled_value) ? 1 : 0;
+			}
+			$departure_cancelled_value = self::get_realtime_field_value($item, array('departure_cancelled', 'departureCancelled', 'vertrek_vervallen', 'vertrekVervallen', 'departureCanceled'));
+			if ($departure_cancelled_value !== null) {
+				$departure_cancelled = self::normalize_boolean_value($departure_cancelled_value) ? 1 : 0;
+			}
+			if ($change_type === 32 && $departure_cancelled === null) {
+				$departure_cancelled = 1;
+			} elseif ($change_type === 39 && $arrival_cancelled === null) {
+				$arrival_cancelled = 1;
+			}
+			if ($cancellation_code === 32 && $departure_cancelled === null) {
+				$departure_cancelled = 1;
+			} elseif ($cancellation_code === 39 && $arrival_cancelled === null) {
+				$arrival_cancelled = 1;
+			}
+			if (in_array($change_type, array(32, 39), true) || in_array($cancellation_code, array(32, 39), true)) {
+				// Explicit whole-call cancellation booleans still take precedence.
+				$explicit_whole_call = false;
+				foreach (array('is_cancelled', 'isCancelled', 'cancelled', 'canceled', 'isCanceled') as $boolean_field) {
+					$value = self::get_realtime_field_value($item, array($boolean_field));
+					if ($value !== null) {
+						$explicit_whole_call = self::normalize_boolean_value($value);
+						break;
+					}
+				}
+				if (!$explicit_whole_call) {
+					$is_cancelled = false;
+				}
+			}
+
 			$is_extra_train = 0;
 			$extra_train_fields = array('is_extra_train', 'isExtraTrain', 'extra_train', 'is_extra', 'isExtra');
 			$extra_train_val = self::get_realtime_field_value($item, $extra_train_fields);
-			if ($extra_train_val !== null) {
-				$is_extra_train = self::normalize_boolean_value($extra_train_val) ? 1 : 0;
-			} elseif (in_array($change_type, array(24, 38), true)) {
-				$is_extra_train = 1;
+			$replacement_number_candidate = $actual_train_number !== '' ? $actual_train_number : $journey_ref;
+			$replacement_number_parts = explode(':', $replacement_number_candidate);
+			$replacement_number_candidate = trim((string) end($replacement_number_parts));
+			$is_replacement_number = self::extract_base_train_number($replacement_number_candidate) !== null;
+			$is_extra_train = (
+				in_array($change_type, array(24, 31), true) ||
+				($extra_train_val !== null && self::normalize_boolean_value($extra_train_val)) ||
+				$is_replacement_number
+			) ? 1 : 0;
+			// DVS can keep the base RitId while carrying the actual replacement number separately.
+			if ($is_replacement_number) {
+				$journey_ref = $replacement_number_candidate;
 			}
 
 			$planned_platform = '';
@@ -1288,6 +1797,8 @@ class OV_Halte_Importer {
 							'service_date'      => $service_date,
 							'change_type'       => $change_type,
 							'is_extra_train'    => $is_extra_train,
+							'arrival_cancelled' => $arrival_cancelled,
+							'departure_cancelled' => $departure_cancelled,
 							'planned_platform'  => $planned_platform !== '' ? $planned_platform : null,
 							'actual_platform'   => $actual_platform !== '' ? $actual_platform : null,
 							'platform_changed'  => $platform_changed,
@@ -1448,16 +1959,18 @@ class OV_Halte_Importer {
 			if ($journey_ref === '' || $stop_code === '') {
 				continue;
 			}
-			// Skip station stops that were already completed >30 minutes ago (except cancellations)
+			// Skip station stops that were already completed >1 hour ago (except cancellations).
+			// This keeps ad-hoc extra stops available to OV Trein Dienstregeling for their full display window.
 			if (!empty($row['expected_time']) && empty($row['is_cancelled'])) {
 				$exp_ts = self::parse_expected_time_to_timestamp($row['expected_time']);
-				if ($exp_ts !== false && ($now_ts - $exp_ts) > 30 * MINUTE_IN_SECONDS) {
+				if ($exp_ts !== false && ($now_ts - $exp_ts) > HOUR_IN_SECONDS) {
 					continue;
 				}
 			}
 			$row['journey_ref'] = $journey_ref;
 			$row['stop_code'] = $stop_code;
-			$unique_rows[$journey_ref . "\0" . $stop_code] = $row;
+			$key = $journey_ref . "\0" . $stop_code;
+			$unique_rows[$key] = $row;
 		}
 		$rows = array_values($unique_rows);
 		if (empty($rows)) {
@@ -1516,7 +2029,7 @@ class OV_Halte_Importer {
 			}
 
 			// build candidate list: explicit variants plus the raw journey_ref
-			$candidates = array_unique(array_merge(array($journey_ref), self::get_realtime_journey_ref_variants($journey_ref)));
+			$candidates = array_unique(array_merge(array($journey_ref), self::get_realtime_journey_ref_variants($journey_ref, false)));
 
 			$best = null;
 			$best_coverage = 0;
@@ -1637,6 +2150,12 @@ class OV_Halte_Importer {
 				}
 				if ($mapped_order !== null && $mapped_order < $earliest_cancel_order && !empty($rows[$idx]['is_cancelled'])) {
 					$rows[$idx]['is_cancelled'] = 0;
+					if (isset($rows[$idx]['arrival_cancelled'])) {
+						$rows[$idx]['arrival_cancelled'] = 0;
+					}
+					if (isset($rows[$idx]['departure_cancelled'])) {
+						$rows[$idx]['departure_cancelled'] = 0;
+					}
 				}
 			}
 		}
@@ -1649,7 +2168,7 @@ class OV_Halte_Importer {
 			$queries = array();
 			foreach ($chunk as $row) {
 				// expected_time, service_date, planned_platform, actual_platform may be empty strings; use NULLIF in the VALUES list
-				$queries[] = "(%s, %s, %d, %d, NULLIF(%s, ''), NULLIF(%s, ''), %d, %d, NULLIF(%s, ''), NULLIF(%s, ''), %d, NOW())";
+				$queries[] = "(%s, %s, %d, %d, NULLIF(%s, ''), NULLIF(%s, ''), %d, %d, NULLIF(%s, ''), NULLIF(%s, ''), NULLIF(%s, ''), NULLIF(%s, ''), %d, NOW())";
 				$values[] = isset($row['journey_ref']) ? $row['journey_ref'] : '';
 				$values[] = isset($row['stop_code']) ? $row['stop_code'] : '';
 				$values[] = isset($row['delay_seconds']) ? (int) $row['delay_seconds'] : 0;
@@ -1658,12 +2177,14 @@ class OV_Halte_Importer {
 				$values[] = isset($row['service_date']) ? $row['service_date'] : '';
 				$values[] = isset($row['change_type']) ? (int) $row['change_type'] : 0;
 				$values[] = isset($row['is_extra_train']) ? (int) $row['is_extra_train'] : 0;
+				$values[] = isset($row['arrival_cancelled']) && $row['arrival_cancelled'] !== null ? (string) (int) $row['arrival_cancelled'] : '';
+				$values[] = isset($row['departure_cancelled']) && $row['departure_cancelled'] !== null ? (string) (int) $row['departure_cancelled'] : '';
 				$values[] = isset($row['planned_platform']) && $row['planned_platform'] !== null ? $row['planned_platform'] : '';
 				$values[] = isset($row['actual_platform']) && $row['actual_platform'] !== null ? $row['actual_platform'] : '';
 				$values[] = isset($row['platform_changed']) ? (int) $row['platform_changed'] : 0;
 			}
 
-			$sql = 'INSERT INTO ' . $table . ' (journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, change_type, is_extra_train, planned_platform, actual_platform, platform_changed, updated_at) VALUES ' . implode(', ', $queries) . ' ON DUPLICATE KEY UPDATE delay_seconds = VALUES(delay_seconds), is_cancelled = VALUES(is_cancelled), expected_time = VALUES(expected_time), service_date = VALUES(service_date), change_type = VALUES(change_type), is_extra_train = VALUES(is_extra_train), planned_platform = VALUES(planned_platform), actual_platform = VALUES(actual_platform), platform_changed = VALUES(platform_changed), updated_at = NOW()';
+			$sql = 'INSERT INTO ' . $table . ' (journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, change_type, is_extra_train, arrival_cancelled, departure_cancelled, planned_platform, actual_platform, platform_changed, updated_at) VALUES ' . implode(', ', $queries) . ' ON DUPLICATE KEY UPDATE delay_seconds = VALUES(delay_seconds), is_cancelled = VALUES(is_cancelled), expected_time = VALUES(expected_time), service_date = VALUES(service_date), change_type = VALUES(change_type), is_extra_train = VALUES(is_extra_train), arrival_cancelled = VALUES(arrival_cancelled), departure_cancelled = VALUES(departure_cancelled), planned_platform = VALUES(planned_platform), actual_platform = VALUES(actual_platform), platform_changed = VALUES(platform_changed), updated_at = NOW()';
 			$result = $wpdb->query($wpdb->prepare($sql, $values));
 
 			if ($result === false) {
@@ -1955,23 +2476,27 @@ class OV_Halte_Importer {
 		return $context;
 	}
 
-	private static function get_realtime_journey_ref_variants($journey_ref) {
+	private static function get_realtime_journey_ref_variants($journey_ref, $include_prefixed_variant = true) {
 		$journey_ref = trim((string) $journey_ref);
 		if ($journey_ref === '') {
 			return array();
 		}
 
 		// Lijn-gekwalificeerde sleutel: "<OPERATOR>:<LINEPLANNINGNUMBER>:<RITNUMMER>".
-		// Zodra we deze context kunnen bepalen, matchen we UITSLUITEND hierop (plus de
-		// letterlijke, altijd-exacte journey_ref zelf) - bewust geen fallback meer naar
-		// het kale/ambigue ritnummer, want dat was precies de bron van foutieve
-		// matches tussen lijnen die toevallig hetzelfde ritnummer gebruiken.
+		// Voeg ook de 3-voorvoegselvariant toe binnen dezelfde lijncontext; match
+		// nooit terug op een kaal, ambigu ritnummer.
 		$context = self::get_realtime_journey_context($journey_ref);
 		if ($context !== null) {
 			$composite = $context['operator'] . ':' . $context['line_planning_number'] . ':' . $context['journey_number'];
 			$variants = array($composite, $journey_ref);
+			if ($include_prefixed_variant && ctype_digit($context['journey_number'])) {
+				$variants[] = $context['operator'] . ':' . $context['line_planning_number'] . ':3' . $context['journey_number'];
+			}
 			if ($context['raw_line_planning_number'] !== $context['line_planning_number'] || $context['raw_journey_number'] !== $context['journey_number']) {
 				$variants[] = $context['operator'] . ':' . $context['raw_line_planning_number'] . ':' . $context['raw_journey_number'];
+				if ($include_prefixed_variant && ctype_digit($context['raw_journey_number'])) {
+					$variants[] = $context['operator'] . ':' . $context['raw_line_planning_number'] . ':3' . $context['raw_journey_number'];
+				}
 			}
 			return array_values(array_unique($variants));
 		}
@@ -2009,7 +2534,7 @@ class OV_Halte_Importer {
 
 	private static function clear_tables() {
 		global $wpdb;
-		$tables = array('notice_assignments', 'notices', 'stop_offsets', 'journeys', 'availability', 'stop_line_patterns', 'stop_lines', 'lines', 'assignments', 'scheduled_stops', 'quays', 'stopplaces');
+		$tables = array('notice_assignments', 'notices', 'route_shapes', 'stop_offsets', 'journeys', 'availability', 'stop_line_patterns', 'stop_lines', 'lines', 'assignments', 'scheduled_stops', 'quays', 'stopplaces');
 		foreach ($tables as $table) {
 			$wpdb->query('DELETE FROM ' . self::table($table));
 		}
@@ -2140,6 +2665,44 @@ class OV_Halte_Importer {
 			$wpdb->query($wpdb->prepare($sql, $values));
 		}
 	}
+	private static function server_import_dir() {
+		return trailingslashit(self::dataset_dir()) . 'incoming';
+	}
+
+	private static function get_server_import_files() {
+		$directory = self::server_import_dir();
+		if (!is_dir($directory)) {
+			throw new RuntimeException('De SFTP-importmap bestaat nog niet. Maak deze map aan: ' . $directory);
+		}
+
+		$filenames = scandir($directory);
+		if ($filenames === false) {
+			throw new RuntimeException('De SFTP-importmap kan niet worden gelezen: ' . $directory);
+		}
+
+		$files = array('chb' => array(), 'psa' => array(), 'netex' => array());
+		foreach ($filenames as $filename) {
+			if ($filename === '.' || $filename === '..') {
+				continue;
+			}
+
+			$path = trailingslashit($directory) . $filename;
+			if (is_link($path) || !is_file($path)) {
+				continue;
+			}
+
+			if (preg_match('/^ExportCHB.*\\.xml(?:\\.gz)?$/i', $filename)) {
+				$files['chb'][] = $filename;
+			} elseif (preg_match('/^PassengerStopAssignmentExportCHB.*\\.xml(?:\\.gz)?$/i', $filename)) {
+				$files['psa'][] = $filename;
+			} elseif (preg_match('/^NeTEx.*\\.xml(?:\\.gz)?$/i', $filename)) {
+				$files['netex'][] = $filename;
+			}
+		}
+
+		return $files;
+	}
+
 	private static function dataset_dir() {
 		$upload = wp_upload_dir();
 		return trailingslashit($upload['basedir']) . 'ov-halte-importer';
@@ -2411,8 +2974,9 @@ class OV_Halte_Importer {
 			'auth_token' => '',
 			'timeout_seconds' => 3,
 			'poll_interval_seconds' => 60,
+			'ns_virtual_train_api_key' => '',
 			// Default InfoPlus cancellation codes (integer array)
-			'infoplus_cancel_codes' => array(25, 32, 34, 39, 44),
+			'infoplus_cancel_codes' => array(25, 44),
 		);
 
 		$settings = get_option(self::OPTION_LIVE_DELAY_SETTINGS, array());
@@ -2472,9 +3036,17 @@ class OV_Halte_Importer {
 			'auth_token' => isset($settings['auth_token']) ? trim($settings['auth_token']) : '',
 			'timeout_seconds' => max(1, (int) $settings['timeout_seconds']),
 			'poll_interval_seconds' => max(10, (int) $settings['poll_interval_seconds']),
+			'ns_virtual_train_api_key' => '',
 			// allow passing infoplus_cancel_codes either as array or CSV string
 			'infoplus_cancel_codes' => isset($settings['infoplus_cancel_codes']) ? $settings['infoplus_cancel_codes'] : array(),
 		);
+		$current_settings = self::get_live_delay_settings();
+		$allowed['ns_virtual_train_api_key'] = !empty($settings['ns_virtual_train_api_key'])
+			? sanitize_text_field($settings['ns_virtual_train_api_key'])
+			: (isset($current_settings['ns_virtual_train_api_key']) ? (string) $current_settings['ns_virtual_train_api_key'] : '');
+		if (!empty($settings['clear_ns_virtual_train_api_key'])) {
+			$allowed['ns_virtual_train_api_key'] = '';
+		}
 
 		// Normalize infoplus_cancel_codes to array of ints
 		$codes = array();
@@ -2641,6 +3213,8 @@ class OV_Halte_Importer {
 			'auth_token' => isset($_POST['ovhi_live_auth_token']) ? sanitize_text_field(wp_unslash($_POST['ovhi_live_auth_token'])) : '',
 			'timeout_seconds' => isset($_POST['ovhi_live_timeout_seconds']) ? (int) $_POST['ovhi_live_timeout_seconds'] : 3,
 			'poll_interval_seconds' => isset($_POST['ovhi_live_poll_interval_seconds']) ? (int) $_POST['ovhi_live_poll_interval_seconds'] : 60,
+			'ns_virtual_train_api_key' => isset($_POST['ovhi_ns_virtual_train_api_key']) ? sanitize_text_field(wp_unslash($_POST['ovhi_ns_virtual_train_api_key'])) : '',
+			'clear_ns_virtual_train_api_key' => isset($_POST['ovhi_clear_ns_virtual_train_api_key']),
 			'infoplus_cancel_codes' => isset($_POST['ovhi_infoplus_cancel_codes']) ? sanitize_text_field(wp_unslash($_POST['ovhi_infoplus_cancel_codes'])) : '',
 		);
 
@@ -2682,6 +3256,149 @@ class OV_Halte_Importer {
 		exit;
 	}
 
+	public static function handle_ns_virtual_train_test() {
+		if (!current_user_can('manage_options')) {
+			wp_die(esc_html__('Je hebt geen rechten om deze actie uit te voeren.', 'ovhi'));
+		}
+		check_admin_referer('ovhi_test_ns_virtual_train_action');
+
+		$settings = self::get_live_delay_settings();
+		$api_key = isset($settings['ns_virtual_train_api_key']) ? trim((string) $settings['ns_virtual_train_api_key']) : '';
+		if ($api_key === '') {
+			self::redirect_admin('error', 'Vul eerst je NS Virtual Train API-sleutel in en sla de instellingen op.');
+		}
+
+		$train_number = isset($_POST['ovhi_test_train_number']) ? trim(sanitize_text_field(wp_unslash($_POST['ovhi_test_train_number']))) : '';
+		$station_code = isset($_POST['ovhi_test_station_code']) ? trim(sanitize_text_field(wp_unslash($_POST['ovhi_test_station_code']))) : '';
+		$datetime_input = isset($_POST['ovhi_test_datetime']) ? trim(sanitize_text_field(wp_unslash($_POST['ovhi_test_datetime']))) : '';
+		if (!preg_match('/^\d{1,8}$/', $train_number) || !preg_match('/^[A-Za-z0-9]{2,12}$/', $station_code)) {
+			self::redirect_admin('error', 'Vul een geldig treinnummer en een geldige NS-stationcode in.');
+		}
+		$test_datetime = self::parse_ns_virtual_train_datetime_input($datetime_input);
+		if ($test_datetime === false) {
+			self::redirect_admin('error', 'Vul een geldige geplande datum en tijd in.');
+		}
+		$station_code = self::normalize_ns_station_code($station_code);
+
+		$endpoint = 'https://gateway.apiportal.ns.nl/virtual-train-api/v1/trein/' . rawurlencode($train_number) . '/' . rawurlencode($station_code);
+		$request_datetime = self::format_ns_virtual_train_datetime($test_datetime->getTimestamp());
+		$endpoint = add_query_arg('dateTime', $request_datetime, $endpoint);
+		$request_args = array(
+			'timeout' => 10,
+			'sslverify' => true,
+			'headers' => array(
+				'Accept' => 'application/json',
+				'Ocp-Apim-Subscription-Key' => $api_key,
+			),
+		);
+		$response = wp_remote_get($endpoint, $request_args);
+		if (is_wp_error($response)) {
+			self::redirect_admin('error', 'De NS Virtual Train API kon niet worden bereikt. Controleer de serververbinding en probeer het opnieuw.');
+		}
+
+		$status = (int) wp_remote_retrieve_response_code($response);
+		if ($status === 401 || $status === 403) {
+			self::redirect_admin('error', 'NS weigert de API-sleutel. Controleer of je subscription voor Ns-App actief is en gebruik een actuele Primary- of Secondary-key.');
+		}
+		if ($status !== 200) {
+			$error_body = trim(wp_strip_all_tags((string) wp_remote_retrieve_body($response)));
+			if (strlen($error_body) > 300) {
+				$error_body = substr($error_body, 0, 300) . '…';
+			}
+			$error_message = 'De NS-aanvraag voor trein ' . $train_number . ' op station ' . $station_code . ' (dateTime=' . $request_datetime . ') gaf HTTP-status ' . $status . '.';
+			if ($error_body !== '') {
+				$error_message .= ' NS-melding: ' . $error_body;
+			} else {
+				$error_message .= ' NS stuurde geen antwoordtekst terug.';
+			}
+			$request_ids = array();
+			foreach (array('x-correlation-id', 'x-request-id', 'apim-request-id', 'request-id') as $header_name) {
+				$header_value = wp_remote_retrieve_header($response, $header_name);
+				if (is_string($header_value) && trim($header_value) !== '') {
+					$request_ids[] = $header_name . '=' . trim($header_value);
+				}
+			}
+			if (!empty($request_ids)) {
+				$error_message .= ' NS-aanvraag-ID: ' . implode(', ', $request_ids) . '.';
+			}
+			self::redirect_admin('error', $error_message);
+		}
+
+		$train_info = json_decode(wp_remote_retrieve_body($response), true);
+		if (!is_array($train_info)) {
+			self::redirect_admin('error', 'NS gaf geen leesbare JSON-treininfo terug.');
+		}
+		if (isset($train_info['payload']) && is_array($train_info['payload'])) {
+			$train_info = $train_info['payload'];
+		}
+		if (isset($train_info['treinen']) && is_array($train_info['treinen'])) {
+			$train_info = $train_info['treinen'];
+		}
+		if (isset($train_info[0]) && is_array($train_info[0])) {
+			$train_info = $train_info[0];
+		}
+
+		$unit_rows = isset($train_info['materieeldelen']) && is_array($train_info['materieeldelen'])
+			? $train_info['materieeldelen']
+			: array();
+		if (empty($unit_rows) && isset($train_info['geplandeMaterieeldelen']) && is_array($train_info['geplandeMaterieeldelen'])) {
+			$unit_rows = $train_info['geplandeMaterieeldelen'];
+		}
+		if (empty($unit_rows) && isset($train_info['treinDelen']) && is_array($train_info['treinDelen'])) {
+			$unit_rows = $train_info['treinDelen'];
+		}
+		$unit_rows = array_values(array_filter($unit_rows, 'is_array'));
+		if (empty($unit_rows)) {
+			self::redirect_admin('ns_api_test_warning', 'De NS API werkt en gaf HTTP 200 terug, maar voor deze trein, halte en tijd zijn geen materieeldelen beschikbaar. Probeer een trein die binnenkort op deze halte vertrekt.');
+		}
+
+		$image_name = '';
+		foreach ($unit_rows as $unit) {
+			$image_name = self::get_ns_train_image_name($unit);
+			if ($image_name !== '') {
+				break;
+			}
+		}
+		if ($image_name === '') {
+			self::redirect_admin('ns_api_test_warning', 'NS gaf ' . count($unit_rows) . ' materieeldeel/-delen terug, maar geen afbeeldingsverwijzing. De API-toegang werkt; controleer een andere rit.');
+		}
+
+		$image_path = implode('/', array_map('rawurlencode', explode('/', $image_name)));
+		$image_response = wp_remote_get(
+			'https://gateway.apiportal.ns.nl/virtual-train-api/v1/images/' . $image_path,
+			array(
+				'timeout' => 10,
+				'sslverify' => true,
+				'headers' => array(
+					'Accept' => 'image/png',
+					'Ocp-Apim-Subscription-Key' => $api_key,
+				),
+			)
+		);
+		if (is_wp_error($image_response) || (int) wp_remote_retrieve_response_code($image_response) !== 200) {
+			$image_status = is_wp_error($image_response) ? 'geen HTTP-antwoord' : 'HTTP-status ' . (int) wp_remote_retrieve_response_code($image_response);
+			self::redirect_admin('ns_api_test_warning', 'NS-treininfo werkt (' . count($unit_rows) . ' materieeldeel/-delen), maar de NS-afbeeldingsaanvraag gaf ' . $image_status . '.');
+		}
+		$content_type = wp_remote_retrieve_header($image_response, 'content-type');
+		$image_body = wp_remote_retrieve_body($image_response);
+		if (!is_string($image_body) || $image_body === '' || (is_string($content_type) && stripos($content_type, 'image/png') === false)) {
+			self::redirect_admin('ns_api_test_warning', 'NS gaf treininfo terug, maar geen geldige PNG-afbeelding.');
+		}
+
+		$success_message = 'NS Virtual Train-aanvraag voor ' . $train_number . ' op ' . $station_code . ' (dateTime=' . $request_datetime . ') gaf HTTP 200: ' . count($unit_rows) . ' materieeldeel/-delen gevonden en een treinillustratie succesvol opgehaald.';
+		$success_request_ids = array();
+		foreach (array('x-correlation-id', 'x-request-id', 'apim-request-id', 'request-id') as $header_name) {
+			$header_value = wp_remote_retrieve_header($response, $header_name);
+			if (is_string($header_value) && trim($header_value) !== '') {
+				$success_request_ids[] = $header_name . '=' . trim($header_value);
+			}
+		}
+		if (!empty($success_request_ids)) {
+			$success_message .= ' NS-aanvraag-ID: ' . implode(', ', $success_request_ids) . '.';
+		}
+		self::redirect_admin('ns_api_test_success', $success_message);
+	}
+
 	public static function get_realtime_delay_map(array $journey_refs, array $stop_codes) {
 		self::sync_remote_realtime_delays_if_needed();
 		global $wpdb;
@@ -2694,13 +3411,30 @@ class OV_Halte_Importer {
 
 		$lookup_journey_refs = array();
 		$lookup_to_scheduled = array();
+		$prefixed_lookup_to_scheduled = array();
 		foreach ($journey_refs as $journey_ref) {
-			foreach (self::get_realtime_journey_ref_variants($journey_ref) as $variant) {
+			$exact_variants = self::get_realtime_journey_ref_variants($journey_ref, false);
+			$all_variants = self::get_realtime_journey_ref_variants($journey_ref);
+			foreach ($exact_variants as $variant) {
 				$lookup_journey_refs[] = $variant;
 				if (!isset($lookup_to_scheduled[$variant])) {
 					$lookup_to_scheduled[$variant] = array();
 				}
 				$lookup_to_scheduled[$variant][] = $journey_ref;
+			}
+			foreach (array_diff($all_variants, $exact_variants) as $variant) {
+				if (!isset($prefixed_lookup_to_scheduled[$variant])) {
+					$prefixed_lookup_to_scheduled[$variant] = array();
+				}
+				$prefixed_lookup_to_scheduled[$variant][] = $journey_ref;
+			}
+		}
+		foreach ($prefixed_lookup_to_scheduled as $variant => $scheduled_refs) {
+			// A prefixed number can also be a real scheduled number. Prefer that
+			// exact identity instead of ambiguously applying its realtime update.
+			if (!isset($lookup_to_scheduled[$variant])) {
+				$lookup_journey_refs[] = $variant;
+				$lookup_to_scheduled[$variant] = $scheduled_refs;
 			}
 		}
 		$lookup_journey_refs = array_values(array_unique(array_filter($lookup_journey_refs)));
@@ -2732,7 +3466,12 @@ class OV_Halte_Importer {
 		$placeholders_s = implode(',', array_fill(0, count($lookup_stop_codes), '%s'));
 		$params = array_merge($lookup_journey_refs, $lookup_stop_codes);
 
-		$query = 'SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time FROM ' . $table . ' WHERE journey_ref IN (' . $placeholders_j . ') AND stop_code IN (' . $placeholders_s . ')';
+		$realtime_columns = $wpdb->get_col("DESCRIBE $table", 0);
+		$event_select = in_array('arrival_cancelled', (array) $realtime_columns, true) && in_array('departure_cancelled', (array) $realtime_columns, true)
+			? 'arrival_cancelled, departure_cancelled'
+			: 'NULL AS arrival_cancelled, NULL AS departure_cancelled';
+		$change_type_select = in_array('change_type', (array) $realtime_columns, true) ? 'change_type' : '0 AS change_type';
+		$query = 'SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, ' . $event_select . ', ' . $change_type_select . ' FROM ' . $table . ' WHERE journey_ref IN (' . $placeholders_j . ') AND stop_code IN (' . $placeholders_s . ')';
 		$rows = $wpdb->get_results($wpdb->prepare($query, $params), ARRAY_A);
 
 		// Verwerk lijn-gekwalificeerde treffers ("OPERATOR:LIJN:RITNUMMER", 2 dubbele
@@ -2748,9 +3487,21 @@ class OV_Halte_Importer {
 
 		$map = array();
 		foreach ((array) $rows as $row) {
+			$change_type = isset($row['change_type']) ? (int) $row['change_type'] : 0;
+			$arrival_cancelled = isset($row['arrival_cancelled']) && $row['arrival_cancelled'] !== null ? (bool) $row['arrival_cancelled'] : null;
+			$departure_cancelled = isset($row['departure_cancelled']) && $row['departure_cancelled'] !== null ? (bool) $row['departure_cancelled'] : null;
+			$has_event_cancellation = !empty($arrival_cancelled) || !empty($departure_cancelled);
+			$is_cancelled = (!empty($row['is_cancelled']) && !$has_event_cancellation) || !empty($departure_cancelled);
+			if ($change_type === 32) {
+				$is_cancelled = true;
+			} elseif ($change_type === 39) {
+				$is_cancelled = false;
+			}
 			$delay = array(
 				'delay_seconds' => isset($row['delay_seconds']) ? (int) $row['delay_seconds'] : 0,
-				'is_cancelled'  => !empty($row['is_cancelled']),
+				'is_cancelled'  => $is_cancelled,
+				'arrival_cancelled' => $arrival_cancelled,
+				'departure_cancelled' => $departure_cancelled,
 				'expected_time' => isset($row['expected_time']) ? $row['expected_time'] : null,
 			);
 			$stored_key = $row['journey_ref'] . '|' . $row['stop_code'];
@@ -2842,6 +3593,7 @@ class OV_Halte_Importer {
 			'scheduled_stops' => 'scheduled_stops',
 			'stop_lines' => 'stop_lines',
 			'stop_line_patterns' => 'stop_line_patterns',
+			'route_shapes' => 'route_shapes',
 			'availability' => 'availability',
 			'journeys' => 'journeys',
 			'notices' => 'notices',
@@ -2927,8 +3679,10 @@ private static function parse_assignment(XMLReader $reader) {
 			'boat_lines' => 0,
 			'stop_lines' => 0,
 			'stop_line_patterns' => 0,
+			'route_shapes' => 0,
 			'journeys' => 0,
 			'stop_offsets' => 0,
+			'route_shapes' => 0,
 			'notices' => 0,
 			'notice_assignments' => 0,
 		);
@@ -2961,6 +3715,8 @@ private static function parse_assignment(XMLReader $reader) {
 		$destination_displays = array();
 		$route_to_line = array();
 		$route_to_direction = array();
+		$routes = array();
+		$route_links = array();
 		$stop_lines = array();
 		$stop_line_patterns = array();
 		$patterns = array();
@@ -3021,11 +3777,21 @@ private static function parse_assignment(XMLReader $reader) {
 
 					case 'Route':
 						$route = self::parse_route($reader);
+						if (!empty($route['route_ref'])) {
+							$routes[$route['route_ref']] = $route;
+						}
 						if (!empty($route['route_ref']) && !empty($route['line_ref'])) {
 							$route_to_line[$route['route_ref']] = $route['line_ref'];
 						}
 						if (!empty($route['route_ref']) && !empty($route['direction_type'])) {
 							$route_to_direction[$route['route_ref']] = $route['direction_type'];
+						}
+						break;
+
+					case 'RouteLink':
+						$route_link = self::parse_route_link($reader);
+						if (!empty($route_link['route_link_ref']) && !empty($route_link['geometry'])) {
+							$route_links[$route_link['route_link_ref']] = $route_link['geometry'];
 						}
 						break;
 
@@ -3085,6 +3851,75 @@ private static function parse_assignment(XMLReader $reader) {
 				$patterns[$pattern_ref]['direction_type'] = $route_to_direction[$pattern_row['route_ref']];
 			}
 		}
+
+		$route_shape_fields = array('route_ref', 'line_ref', 'direction_type', 'transport_mode', 'min_lat', 'max_lat', 'min_lon', 'max_lon', 'geometry_json');
+		$route_shape_rows = array();
+		$count_route_shapes = 0;
+		foreach ($routes as $route_ref => $route) {
+			$line_ref = isset($route['line_ref']) ? trim((string) $route['line_ref']) : '';
+			$link_refs = isset($route['link_refs']) ? $route['link_refs'] : array();
+			if ($line_ref === '' || empty($link_refs)) {
+				continue;
+			}
+
+			$coordinates = array();
+			$has_complete_geometry = true;
+			foreach ($link_refs as $link_ref) {
+				if (empty($route_links[$link_ref])) {
+					$has_complete_geometry = false;
+					break;
+				}
+				$link_coordinates = json_decode($route_links[$link_ref], true);
+				if (!is_array($link_coordinates) || count($link_coordinates) < 2) {
+					$has_complete_geometry = false;
+					break;
+				}
+				foreach ($link_coordinates as $coordinate) {
+					$last = empty($coordinates) ? null : $coordinates[count($coordinates) - 1];
+					if ($last === null || abs($last[0] - $coordinate[0]) > 0.000001 || abs($last[1] - $coordinate[1]) > 0.000001) {
+						$coordinates[] = $coordinate;
+					}
+				}
+			}
+
+			if (!$has_complete_geometry || count($coordinates) < 2) {
+				continue;
+			}
+
+			$min_lat = $max_lat = $coordinates[0][0];
+			$min_lon = $max_lon = $coordinates[0][1];
+			foreach ($coordinates as $coordinate) {
+				$min_lat = min($min_lat, $coordinate[0]);
+				$max_lat = max($max_lat, $coordinate[0]);
+				$min_lon = min($min_lon, $coordinate[1]);
+				$max_lon = max($max_lon, $coordinate[1]);
+			}
+			$line = isset($lines[$line_ref]) ? $lines[$line_ref] : array();
+			$route_shape_rows[] = array(
+				'route_ref' => $route_ref,
+				'line_ref' => $line_ref,
+				'direction_type' => isset($route['direction_type']) && $route['direction_type'] !== ''
+					? $route['direction_type']
+					: (isset($route_to_direction[$route_ref]) ? $route_to_direction[$route_ref] : ''),
+				'transport_mode' => isset($line['transport_mode']) && $line['transport_mode'] !== '' ? $line['transport_mode'] : 'bus',
+				'min_lat' => $min_lat,
+				'max_lat' => $max_lat,
+				'min_lon' => $min_lon,
+				'max_lon' => $max_lon,
+				'geometry_json' => self::encode_import_blob($coordinates),
+			);
+			if (count($route_shape_rows) >= 25) {
+				self::bulk_upsert('route_shapes', $route_shape_fields, $route_shape_rows);
+				$count_route_shapes += count($route_shape_rows);
+				$route_shape_rows = array();
+			}
+		}
+
+		if (!empty($route_shape_rows)) {
+			self::bulk_upsert('route_shapes', $route_shape_fields, $route_shape_rows);
+			$count_route_shapes += count($route_shape_rows);
+		}
+		unset($route_shape_rows, $route_links, $routes);
 
 		$assigned_quays = array();
 		$assignment_rows = $wpdb->get_results('SELECT scheduled_stop_point_ref, quay_code FROM ' . self::table('assignments'), ARRAY_A);
@@ -3387,6 +4222,7 @@ private static function parse_assignment(XMLReader $reader) {
 			'stop_line_patterns' => $count_stop_line_patterns,
 			'journeys' => $journey_count,
 			'stop_offsets' => $count_stop_offsets,
+			'route_shapes' => $count_route_shapes,
 			'notices' => $count_notices,
 			'notice_assignments' => $count_notice_assignments,
 		);
@@ -3560,6 +4396,7 @@ private static function parse_assignment(XMLReader $reader) {
 			'route_ref' => (string) $reader->getAttribute('id'),
 			'line_ref' => '',
 			'direction_type' => '',
+			'link_refs' => array(),
 		);
 
 		while ($reader->read()) {
@@ -3575,9 +4412,69 @@ private static function parse_assignment(XMLReader $reader) {
 				// ServiceJourneyPattern. Dit vangen we hier op als fallback,
 				// zodat inbound/outbound alsnog correct bepaald wordt.
 				$data['direction_type'] = trim($reader->readString());
+			} elseif ($reader->nodeType === XMLReader::ELEMENT && $reader->localName === 'OnwardRouteLinkRef') {
+				$link_ref = trim((string) $reader->getAttribute('ref'));
+				if ($link_ref !== '') {
+					$data['link_refs'][] = $link_ref;
+				}
 			}
 		}
 
+		return $data;
+	}
+
+	private static function parse_route_link(XMLReader $reader) {
+		$depth = $reader->depth;
+		$data = array(
+			'route_link_ref' => (string) $reader->getAttribute('id'),
+			'geometry' => '',
+		);
+		$coordinates = array();
+		$has_invalid_coordinate = false;
+
+		while ($reader->read()) {
+			if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->depth === $depth && $reader->localName === 'RouteLink') {
+				break;
+			}
+			if ($reader->nodeType !== XMLReader::ELEMENT || $reader->localName !== 'posList') {
+				continue;
+			}
+
+			$dimension = (int) $reader->getAttribute('srsDimension');
+			if ($dimension === 0) {
+				$dimension = (int) $reader->getAttribute('dimension');
+			}
+			if ($dimension !== 0 && $dimension !== 2) {
+				$has_invalid_coordinate = true;
+				$reader->readString();
+				continue;
+			}
+
+			$values = preg_split('/[\s,]+/', trim($reader->readString()), -1, PREG_SPLIT_NO_EMPTY);
+			if (count($values) % 2 !== 0) {
+				$has_invalid_coordinate = true;
+			}
+			for ($index = 0; $index + 1 < count($values); $index += 2) {
+				if (!is_numeric($values[$index]) || !is_numeric($values[$index + 1])) {
+					$has_invalid_coordinate = true;
+					continue;
+				}
+				$x = (float) $values[$index];
+				$y = (float) $values[$index + 1];
+				if ($x < 100000 || $x > 300000 || $y < 300000 || $y > 650000) {
+					$has_invalid_coordinate = true;
+					continue;
+				}
+				$point = self::rd_to_wgs84($x, $y);
+				if ($point['lat'] != 0.0 && $point['lon'] != 0.0) {
+					$coordinates[] = array($point['lat'], $point['lon']);
+				}
+			}
+		}
+
+		if (!$has_invalid_coordinate && count($coordinates) >= 2) {
+			$data['geometry'] = self::encode_import_blob($coordinates);
+		}
 		return $data;
 	}
 
@@ -4028,12 +4925,13 @@ private static function parse_assignment(XMLReader $reader) {
 
 	private static function clean_destination_text($value) {
 		$value = html_entity_decode((string) $value, ENT_QUOTES, 'UTF-8');
-		$value = trim(preg_replace('/\s+/', ' ', $value));
+		$value = trim(preg_replace('/[\s\p{Z}]+/u', ' ', $value));
 		if ($value === '') {
 			return '';
 		}
 
 		$cleaned = preg_replace('/\s+via(?:\s+.*)?$/i', '', $value);
+		$cleaned = preg_replace('/\s+niet(?:\s+.*)?$/i', '', $value);
 		$cleaned = trim((string) $cleaned);
 
 		return $cleaned !== '' ? $cleaned : $value;
@@ -4139,7 +5037,7 @@ private static function parse_assignment(XMLReader $reader) {
 			)
 		);
 
-		$train_items = self::find_train_departure_items($station_codes, $train_schedule_base_url, 7);
+		$train_items = self::find_train_departure_items($station_codes, $train_schedule_base_url, 9);
 
 		$quay_codes = array();
 		$quay_inputs = array_merge(
@@ -4343,13 +5241,21 @@ private static function parse_assignment(XMLReader $reader) {
 		ob_start();
 		?>
 		<div class="ovhi-list">
-			<?php if (!empty($train_items)) : ?>
-				<div class="ovhi-heading">Eerstvolgende geplande treinen</div>
-				<?php echo self::render_departure_items($train_items); ?>
-			<?php endif; ?>
-			<?php if (!empty($bus_items)) : ?>
-				<div class="ovhi-heading">Eerstvolgende geplande bussen</div>
-				<?php echo self::render_departure_items($bus_items); ?>
+			<?php if (!empty($train_items) || !empty($bus_items)) : ?>
+				<div class="ovhi-ground-transport">
+					<?php if (!empty($train_items)) : ?>
+						<section class="ovhi-service-group">
+							<div class="ovhi-heading">Eerstvolgende geplande treinen</div>
+							<?php echo self::render_departure_items($train_items); ?>
+						</section>
+					<?php endif; ?>
+					<?php if (!empty($bus_items)) : ?>
+						<section class="ovhi-service-group">
+							<div class="ovhi-heading">Eerstvolgende geplande bussen</div>
+							<?php echo self::render_departure_items($bus_items); ?>
+						</section>
+					<?php endif; ?>
+				</div>
 			<?php endif; ?>
 			<?php if (!empty($boat_items)) : ?>
 				<div class="ovhi-heading">Eerstvolgende geplande boten</div>
@@ -4358,7 +5264,7 @@ private static function parse_assignment(XMLReader $reader) {
 			<?php if (!empty($atts['departures_url'])) : ?>
 				<p class="ovhi-link-spacer"></p>
 				<div class="ovhi-item ovhi-item-link">
-					<a class="ovhi-departures-link" href="<?php echo esc_url($atts['departures_url']); ?>">Actuele vertrektijden</a>
+					<a class="ovhi-departures-link" data-analytics-event="actual_departures_click" href="<?php echo esc_url($atts['departures_url']); ?>">Actuele vertrektijden</a>
 				</div>
 			<?php endif; ?>
 		</div>
@@ -4366,7 +5272,7 @@ private static function parse_assignment(XMLReader $reader) {
 		return ob_get_clean();
 	}
 
-	private static function find_train_departure_items(array $station_codes, $train_schedule_base_url, $limit = 7) {
+	private static function find_train_departure_items(array $station_codes, $train_schedule_base_url, $limit = 9) {
 		if (empty($station_codes) || !class_exists('OV_Trein_Dienstregeling') || !OV_Trein_Dienstregeling::is_data_available()) {
 			return array();
 		}
@@ -4380,7 +5286,7 @@ private static function parse_assignment(XMLReader $reader) {
 				$train_schedule_base_url
 			);
 			foreach ($station_items as $item) {
-				$items[] = $item;
+				$items[] = self::enrich_train_departure_from_ns_api($item, $station_code);
 				if (count($items) >= $limit) {
 					return $items;
 				}
@@ -4390,16 +5296,545 @@ private static function parse_assignment(XMLReader $reader) {
 		return $items;
 	}
 
+	public static function enrich_train_departure_for_external_display(array $item, $station_code) {
+		return self::enrich_train_departure_from_ns_api($item, $station_code);
+	}
+
+	private static function normalize_ns_station_code($station_code) {
+		$station_code = trim((string) $station_code);
+		return $station_code === '' ? '' : ucfirst(strtolower($station_code));
+	}
+
+	private static function parse_ns_virtual_train_datetime_input($datetime_input) {
+		$datetime_input = trim((string) $datetime_input);
+		if ($datetime_input === '') {
+			return false;
+		}
+
+		try {
+			$datetime = DateTimeImmutable::createFromFormat('!Y-m-d\\TH:i', $datetime_input, wp_timezone());
+			$errors = DateTimeImmutable::getLastErrors();
+			if (!$datetime || (is_array($errors) && ($errors['warning_count'] > 0 || $errors['error_count'] > 0))) {
+				return false;
+			}
+			return $datetime;
+		} catch (Exception $exception) {
+			return false;
+		}
+	}
+
+	private static function format_ns_virtual_train_datetime($timestamp) {
+		$datetime = new DateTimeImmutable('@' . (int) $timestamp);
+		return $datetime->setTimezone(wp_timezone())->format('Y-m-d\\TH:i');
+	}
+
+	private static function enrich_train_departure_from_ns_api(array $item, $station_code) {
+		$settings = self::get_live_delay_settings();
+		$api_key = isset($settings['ns_virtual_train_api_key']) ? trim((string) $settings['ns_virtual_train_api_key']) : '';
+		if ($api_key === '') {
+			return $item;
+		}
+
+		$departure = isset($item['popup_departure']) && is_array($item['popup_departure']) ? $item['popup_departure'] : array();
+		if (!empty($departure['is_cancelled'])) {
+			return $item;
+		}
+		$train_number = isset($departure['train_number']) ? trim((string) $departure['train_number']) : '';
+		$timestamp = isset($departure['timestamp']) ? (int) $departure['timestamp'] : 0;
+		$station_code = self::normalize_ns_station_code($station_code);
+		if ($train_number === '' || !ctype_digit($train_number) || $station_code === '' || $timestamp <= 0) {
+			return $item;
+		}
+
+		$station_uic_map = self::fetch_ns_station_uic_map($api_key);
+		$station_uic = isset($station_uic_map[strtolower($station_code)]) ? $station_uic_map[strtolower($station_code)] : '';
+		if ($station_uic === '') {
+			$warning_key = 'ovhi_ns_station_uic_missing_v1_' . md5($api_key . '|' . strtolower($station_code));
+			if (self::cache_get($warning_key) === false) {
+				error_log('OVHI has no NS station UIC mapping for station code ' . $station_code . '.');
+				self::cache_set($warning_key, 1, DAY_IN_SECONDS);
+			}
+		}
+		$crowd_info = self::fetch_ns_train_crowd_forecast($train_number, $timestamp, $api_key, $station_uic);
+		$cache_key = 'ovhi_ns_vt_train_v5_' . md5($train_number . '|' . $station_code . '|' . wp_date('Y-m-d', $timestamp));
+		$train_info = self::cache_get($cache_key);
+		if ($train_info === false) {
+			$endpoint = 'https://gateway.apiportal.ns.nl/virtual-train-api/v1/trein/' . rawurlencode($train_number) . '/' . rawurlencode($station_code);
+			$endpoint = add_query_arg(
+				array(
+					'dateTime' => self::format_ns_virtual_train_datetime($timestamp),
+					'features' => 'zitplaats,drukte',
+				),
+				$endpoint
+			);
+			$response = wp_remote_get(
+				$endpoint,
+				array(
+					'timeout' => 5,
+					'sslverify' => true,
+					'headers' => array(
+						'Accept' => 'application/json',
+						'Ocp-Apim-Subscription-Key' => $api_key,
+					),
+				)
+			);
+			$train_info = array();
+			if (!is_wp_error($response) && (int) wp_remote_retrieve_response_code($response) === 200) {
+				$decoded = json_decode(wp_remote_retrieve_body($response), true);
+				if (is_array($decoded)) {
+					if (isset($decoded['payload']) && is_array($decoded['payload'])) {
+						$decoded = $decoded['payload'];
+					}
+					if (isset($decoded['treinen']) && is_array($decoded['treinen'])) {
+						$decoded = $decoded['treinen'];
+					}
+					if (isset($decoded[0]) && is_array($decoded[0])) {
+						$decoded = $decoded[0];
+					}
+					$train_info = $decoded;
+				}
+			}
+			// Cache both hits and misses briefly to avoid repeating failed calls
+			// on every page view when the NS API has no data for a departure.
+			self::cache_set($cache_key, $train_info, 60);
+		}
+
+		if (!is_array($train_info) || empty($train_info)) {
+			$item['virtual_train_details'] = array(
+				'crowd' => $crowd_info,
+				'seats' => null,
+				'bicycle_spaces' => null,
+				'facilities' => array(),
+			);
+			return $item;
+		}
+
+		$train_crowd = isset($train_info['crowdInfoResponse']) && is_scalar($train_info['crowdInfoResponse'])
+			? self::normalize_ns_train_crowd($train_info['crowdInfoResponse'])
+			: '';
+		if ($train_crowd === '' && isset($train_info['drukteVoorspelling']) && is_array($train_info['drukteVoorspelling'])) {
+			$train_crowd = self::normalize_ns_train_crowd(isset($train_info['drukteVoorspelling']['classification']) ? $train_info['drukteVoorspelling']['classification'] : '');
+		}
+		$car_crowd = '';
+		$car_crowd_rank = 0;
+		$ns_units = array();
+		$unit_rows = isset($train_info['materieeldelen']) && is_array($train_info['materieeldelen'])
+			? $train_info['materieeldelen']
+			: array();
+		if (empty($unit_rows) && isset($train_info['geplandeMaterieeldelen']) && is_array($train_info['geplandeMaterieeldelen'])) {
+			$unit_rows = $train_info['geplandeMaterieeldelen'];
+		}
+		if (empty($unit_rows) && isset($train_info['treinDelen']) && is_array($train_info['treinDelen'])) {
+			$unit_rows = $train_info['treinDelen'];
+		}
+		$seat_total = 0;
+		$has_seat_data = false;
+		$bicycle_space_total = 0;
+		$has_bicycle_space_data = false;
+		$train_facilities = array();
+		foreach ($unit_rows as $unit) {
+			if (!is_array($unit)) {
+				continue;
+			}
+			$materieel_type = isset($unit['materieelType']) ? trim((string) $unit['materieelType']) : '';
+			$unit_type = isset($unit['type']) ? trim((string) $unit['type']) : '';
+			$number = isset($unit['materieelnummer']) ? trim((string) $unit['materieelnummer']) : '';
+			if ($number !== '' && is_numeric($number) && (int) $number <= 0) {
+				$number = '';
+			}
+			$image_name = self::get_ns_train_image_name($unit);
+			$facilities = isset($unit['faciliteiten']) && is_array($unit['faciliteiten']) ? $unit['faciliteiten'] : array();
+			$seating = isset($unit['zitplaatsen']) && is_array($unit['zitplaatsen']) ? $unit['zitplaatsen'] : array();
+			$cars = isset($unit['bakken']) && is_array($unit['bakken']) ? $unit['bakken'] : array();
+			foreach ($cars as $car) {
+				if (!is_array($car) || !isset($car['drukte'])) {
+					continue;
+				}
+				$car_classification = self::normalize_ns_train_crowd($car['drukte']);
+				$car_rank = array_search($car_classification, array('Rustig', 'Gemiddeld', 'Druk'), true);
+				if ($car_rank !== false && ($car_rank + 1) > $car_crowd_rank) {
+					$car_crowd_rank = $car_rank + 1;
+					$car_crowd = $car_classification;
+				}
+			}
+			foreach (array('zitplaatsEersteKlas', 'zitplaatsTweedeKlas', 'klapstoelEersteKlas', 'klapstoelTweedeKlas') as $seat_key) {
+				if (isset($seating[$seat_key]) && is_numeric($seating[$seat_key]) && (int) $seating[$seat_key] >= 0) {
+					$seat_total += (int) $seating[$seat_key];
+					$has_seat_data = true;
+				}
+			}
+			if (isset($seating['fietsplekken']) && is_numeric($seating['fietsplekken']) && (int) $seating['fietsplekken'] >= 0) {
+				$bicycle_space_total += (int) $seating['fietsplekken'];
+				$has_bicycle_space_data = true;
+			}
+			foreach ($facilities as $facility) {
+				if (is_string($facility) && trim($facility) !== '' && !in_array(trim($facility), $train_facilities, true)) {
+					$train_facilities[] = trim($facility);
+				}
+			}
+			$ns_units[] = array(
+				'type' => $unit_type,
+				'designation' => $materieel_type,
+				'number' => $number,
+				'accessible' => in_array('TOEGANKELIJK', $facilities, true) ? 'J' : 'N',
+				'image_url' => $image_name !== '' ? self::get_ns_train_image_proxy_url($image_name) : '',
+				'image_alt' => trim($unit_type . ' ' . $materieel_type . ($number !== '' ? ' ' . $number : '')),
+			);
+		}
+
+		if ($crowd_info === '') {
+			$crowd_info = $train_crowd !== '' ? $train_crowd : $car_crowd;
+		}
+		$item['virtual_train_details'] = array(
+			'crowd' => $crowd_info,
+			'seats' => $has_seat_data ? $seat_total : null,
+			'bicycle_spaces' => $has_bicycle_space_data ? $bicycle_space_total : null,
+			'facilities' => array_values($train_facilities),
+		);
+
+		if (!empty($ns_units)) {
+			$previous_units = isset($item['composition']) && is_array($item['composition']) ? $item['composition'] : array();
+			foreach ($ns_units as $index => &$ns_unit) {
+				$previous = isset($previous_units[$index]) && is_array($previous_units[$index]) ? $previous_units[$index] : array();
+				foreach (array('type', 'designation', 'number', 'accessible') as $field) {
+					if (empty($ns_unit[$field]) && !empty($previous[$field])) {
+						$ns_unit[$field] = (string) $previous[$field];
+					}
+				}
+			}
+			unset($ns_unit);
+			$item['composition'] = $ns_units;
+			if (empty($item['train_type']) && !empty($train_info['type'])) {
+				$item['train_type'] = (string) $train_info['type'];
+			}
+		}
+		return $item;
+	}
+
+	private static function fetch_ns_station_uic_map($api_key) {
+		$cache_key = 'ovhi_ns_station_uic_map_v1_' . md5($api_key);
+		$station_map = self::cache_get($cache_key);
+		if ($station_map !== false) {
+			return is_array($station_map) ? $station_map : array();
+		}
+
+		$response = wp_remote_get(
+			'https://gateway.apiportal.ns.nl/reisinformatie-api/api/v2/stations?countryCodes=NL',
+			array(
+				'timeout' => 10,
+				'sslverify' => true,
+				'headers' => array(
+					'Accept' => 'application/json',
+					'Ocp-Apim-Subscription-Key' => $api_key,
+				),
+			)
+		);
+		$station_map = array();
+		$cache_ttl = 10 * MINUTE_IN_SECONDS;
+		if (is_wp_error($response)) {
+			error_log('OVHI NS station UIC lookup failed: ' . $response->get_error_message());
+		} else {
+			$response_code = (int) wp_remote_retrieve_response_code($response);
+			if ($response_code !== 200) {
+				error_log('OVHI NS station UIC lookup returned HTTP ' . $response_code . '.');
+			} else {
+				$decoded = json_decode(wp_remote_retrieve_body($response), true);
+				if (is_array($decoded)) {
+					$stations = isset($decoded['payload']) && is_array($decoded['payload']) ? $decoded['payload'] : $decoded;
+					if (isset($stations['stations']) && is_array($stations['stations'])) {
+						$stations = $stations['stations'];
+					}
+					foreach ($stations as $station) {
+						if (!is_array($station)) {
+							continue;
+						}
+						$station_code = '';
+						$station_uic = '';
+						foreach ($station as $key => $value) {
+							if (!is_scalar($value)) {
+								continue;
+							}
+							$key = strtolower((string) $key);
+							if (in_array($key, array('code', 'stationcode'), true)) {
+								$station_code = trim((string) $value);
+							} elseif (in_array($key, array('uiccode', 'stationuic', 'uic'), true)) {
+								$station_uic = trim((string) $value);
+							}
+						}
+						if ($station_code !== '' && $station_uic !== '' && ctype_digit($station_uic)) {
+							$station_map[strtolower($station_code)] = $station_uic;
+						}
+					}
+					if (!empty($station_map)) {
+						$cache_ttl = 7 * DAY_IN_SECONDS;
+					} else {
+						error_log('OVHI NS station UIC lookup returned no station code/UIC pairs.');
+					}
+				} else {
+					error_log('OVHI NS station UIC lookup returned invalid JSON.');
+				}
+			}
+		}
+		self::cache_set($cache_key, $station_map, $cache_ttl);
+		return $station_map;
+	}
+
+	private static function fetch_ns_train_crowd_forecast($train_number, $timestamp, $api_key, $station_uic) {
+		$service_date = wp_date('Y-m-d', (int) $timestamp);
+		$cache_key = 'ovhi_ns_vt_prognose_v5_' . md5($train_number . '|' . $service_date . '|' . $station_uic);
+		$classification = self::cache_get($cache_key);
+		if ($classification !== false) {
+			return (string) $classification;
+		}
+
+		$response = wp_remote_get(
+			'https://gateway.apiportal.ns.nl/virtual-train-api/v1/prognose/' . rawurlencode((string) $train_number),
+			array(
+				'timeout' => 5,
+				'sslverify' => true,
+				'headers' => array(
+					'Accept' => 'application/json',
+					'Ocp-Apim-Subscription-Key' => $api_key,
+				),
+			)
+		);
+		$classification = '';
+		if (is_wp_error($response)) {
+			error_log('OVHI getPrognose request failed for train ' . $train_number . ': ' . $response->get_error_message());
+		} else {
+			$response_code = (int) wp_remote_retrieve_response_code($response);
+			if ($response_code !== 200) {
+				error_log('OVHI getPrognose returned HTTP ' . $response_code . ' for train ' . $train_number . '.');
+			} else {
+				$decoded = json_decode(wp_remote_retrieve_body($response), true);
+				if (is_array($decoded)) {
+					for ($depth = 0; $depth < 3; $depth++) {
+						$unwrapped = false;
+						foreach (array('payload', 'data', 'result') as $wrapper) {
+							if (isset($decoded[$wrapper]) && is_array($decoded[$wrapper])) {
+								$decoded = $decoded[$wrapper];
+								$unwrapped = true;
+								break;
+							}
+						}
+						if (!$unwrapped) {
+							break;
+						}
+					}
+					if (isset($decoded['prognoses']) && is_array($decoded['prognoses'])) {
+						foreach ($decoded['prognoses'] as $prognosis) {
+							if (!is_array($prognosis)) {
+								continue;
+							}
+							if ($station_uic === '' || !isset($prognosis['stationUic']) || trim((string) $prognosis['stationUic']) !== (string) $station_uic) {
+								continue;
+							}
+							if (isset($prognosis['trainNumber']) && (string) $prognosis['trainNumber'] !== (string) $train_number) {
+								continue;
+							}
+							if (isset($prognosis['date']) && (string) $prognosis['date'] !== $service_date) {
+								continue;
+							}
+							$classification = self::normalize_ns_train_crowd(isset($prognosis['classification']) ? $prognosis['classification'] : '');
+							if ($classification !== '') {
+								break;
+							}
+						}
+					} elseif (isset($decoded[0]) && is_array($decoded[0])) {
+						$decoded = $decoded[0];
+					}
+					if ($classification === '') {
+						foreach ($decoded as $key => $value) {
+							if (strtolower((string) $key) === 'classification') {
+								if (
+									$station_uic !== ''
+									&& isset($decoded['stationUic'])
+									&& trim((string) $decoded['stationUic']) !== (string) $station_uic
+								) {
+									break;
+								}
+								$classification = self::normalize_ns_train_crowd($value);
+								break;
+							}
+						}
+					}
+					if ($classification === '') {
+						error_log('OVHI getPrognose response had no usable classification for train ' . $train_number . '; keys: ' . implode(',', array_map('strval', array_keys($decoded))) . '.');
+					}
+				} else {
+					error_log('OVHI getPrognose returned invalid JSON for train ' . $train_number . '.');
+				}
+			}
+		}
+		self::cache_set($cache_key, $classification, MINUTE_IN_SECONDS);
+		return $classification;
+	}
+
+	private static function normalize_ns_train_crowd($value) {
+		if (!is_scalar($value)) {
+			return '';
+		}
+		$classification = strtoupper(trim((string) preg_replace('/^.*classification\./i', '', (string) $value)));
+		$labels = array(
+			'LOW' => 'Rustig',
+			'MEDIUM' => 'Gemiddeld',
+			'HIGH' => 'Druk',
+		);
+		return isset($labels[$classification]) ? $labels[$classification] : '';
+	}
+
+	private static function get_ns_train_image_name(array $unit) {
+		$candidates = array();
+		if (!empty($unit['afbeelding']) && is_string($unit['afbeelding'])) {
+			$candidates[] = $unit['afbeelding'];
+		}
+		if (!empty($unit['afbeeldingsSpecs']['imageUrl']) && is_string($unit['afbeeldingsSpecs']['imageUrl'])) {
+			$candidates[] = $unit['afbeeldingsSpecs']['imageUrl'];
+		}
+		foreach ($candidates as $candidate) {
+			$path = wp_parse_url($candidate, PHP_URL_PATH);
+			$path = is_string($path) && $path !== '' ? $path : $candidate;
+			if (strpos($path, '/images/') !== false) {
+				$path = substr($path, strrpos($path, '/images/') + 8);
+			} elseif (strpos($path, '/') !== false && preg_match('#/v1/images/([^?]+)$#i', $path, $matches)) {
+				$path = $matches[1];
+			}
+			$image_name = trim(rawurldecode($path), '/');
+			if ($image_name !== '' && !preg_match('/\.png$/i', $image_name)) {
+				$image_name .= '.png';
+			}
+			if (preg_match('#^[A-Za-z0-9][A-Za-z0-9._-]{0,159}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,159})?\.png$#i', $image_name)) {
+				return $image_name;
+			}
+		}
+		return '';
+	}
+
+	private static function get_ns_train_image_proxy_url($image_name) {
+		$image_name = trim((string) $image_name, '/');
+		$signature = hash_hmac('sha256', $image_name, wp_salt('auth'));
+		return add_query_arg(
+			array('image' => $image_name, 'signature' => $signature),
+			rest_url('ovhi/v1/ns-image')
+		);
+	}
+
+	public static function register_ns_virtual_train_image_route() {
+		add_filter('rest_pre_serve_request', array(__CLASS__, 'serve_ns_virtual_train_image_response'), 10, 4);
+		register_rest_route(
+			'ovhi/v1',
+			'/ns-image',
+			array(
+				'methods' => 'GET',
+				'callback' => array(__CLASS__, 'serve_ns_virtual_train_image'),
+				'permission_callback' => '__return_true',
+				'args' => array(
+					'image' => array('required' => true, 'sanitize_callback' => 'sanitize_text_field'),
+					'signature' => array('required' => true, 'sanitize_callback' => 'sanitize_text_field'),
+				),
+			)
+		);
+	}
+
+	public static function serve_ns_virtual_train_image_response($served, $result, $request, $server) {
+		if (!is_object($request) || !method_exists($request, 'get_route') || $request->get_route() !== '/ovhi/v1/ns-image') {
+			return $served;
+		}
+		if (!is_object($result) || !method_exists($result, 'get_data')) {
+			return $served;
+		}
+		$image_data = $result->get_data();
+		if (!is_string($image_data)) {
+			return $served;
+		}
+		$status = method_exists($result, 'get_status') ? (int) $result->get_status() : 200;
+		if (function_exists('status_header')) {
+			status_header($status);
+		}
+		foreach ((array) $result->get_headers() as $name => $value) {
+			header($name . ': ' . $value);
+		}
+		echo $image_data;
+		return true;
+	}
+
+	public static function serve_ns_virtual_train_image($request) {
+		$image_name = trim((string) $request->get_param('image'), '/');
+		$signature = (string) $request->get_param('signature');
+		$expected_signature = hash_hmac('sha256', $image_name, wp_salt('auth'));
+		if (!preg_match('#^[A-Za-z0-9][A-Za-z0-9._-]{0,159}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,159})?\.png$#i', $image_name) || !hash_equals($expected_signature, $signature)) {
+			return new WP_Error('ovhi_invalid_ns_image', 'Ongeldige afbeelding.', array('status' => 404));
+		}
+
+		$cache_key = 'ovhi_ns_vt_image_' . md5($image_name);
+		$image_data = self::cache_get_binary($cache_key, WEEK_IN_SECONDS);
+		if (!is_string($image_data) || $image_data === '') {
+			$settings = self::get_live_delay_settings();
+			$api_key = isset($settings['ns_virtual_train_api_key']) ? trim((string) $settings['ns_virtual_train_api_key']) : '';
+			if ($api_key === '') {
+				return new WP_Error('ovhi_ns_api_unconfigured', 'NS Virtual Train API is niet ingesteld.', array('status' => 503));
+			}
+			$image_path = implode('/', array_map('rawurlencode', explode('/', $image_name)));
+			$response = wp_remote_get(
+				'https://gateway.apiportal.ns.nl/virtual-train-api/v1/images/' . $image_path,
+				array(
+					'timeout' => 8,
+					'sslverify' => true,
+					'headers' => array(
+						'Accept' => 'image/png',
+						'Ocp-Apim-Subscription-Key' => $api_key,
+					),
+				)
+			);
+			if (is_wp_error($response) || (int) wp_remote_retrieve_response_code($response) !== 200) {
+				return new WP_Error('ovhi_ns_image_unavailable', 'NS-treintekening is tijdelijk niet beschikbaar.', array('status' => 502));
+			}
+			$image_data = wp_remote_retrieve_body($response);
+			$content_type = wp_remote_retrieve_header($response, 'content-type');
+			if (!is_string($image_data) || $image_data === '' || (is_string($content_type) && stripos($content_type, 'image/png') === false)) {
+				return new WP_Error('ovhi_ns_image_invalid', 'NS gaf geen PNG-afbeelding terug.', array('status' => 502));
+			}
+			self::cache_set_binary($cache_key, $image_data, WEEK_IN_SECONDS);
+		}
+
+		return new WP_REST_Response(
+			$image_data,
+			200,
+			array(
+				'Content-Type' => 'image/png',
+				'Cache-Control' => 'public, max-age=604800',
+				'X-Content-Type-Options' => 'nosniff',
+				'X-Robots-Tag' => 'noindex, nofollow',
+			)
+		);
+	}
+
 	private static function render_departure_items(array $items) {
 		ob_start();
 		foreach ($items as $item) {
 			$background = !empty($item['colour']) ? $item['colour'] : self::FALLBACK_COLOR;
 			$text_color = self::resolve_text_colour($background, isset($item['text_colour']) ? $item['text_colour'] : '');
 			$destination = !empty($item['destination']) ? $item['destination'] : (isset($item['line_name']) ? $item['line_name'] : '');
+			$is_train_departure = !empty($item['popup_departure']) || (isset($item['transport_mode']) && $item['transport_mode'] === 'train');
+			if ($is_train_departure) {
+				$line_code = isset($item['line_code']) ? trim((string) $item['line_code']) : '';
+				if ($line_code === '' && isset($item['public_code'])) {
+					$line_code = trim((string) $item['public_code']);
+				}
+				if ($line_code !== '') {
+					$destination = preg_replace('/^\s*' . preg_quote($line_code, '/') . '(?:\s+|$)/i', '', $destination, 1);
+					$destination = ltrim($destination);
+				}
+			}
 			$departure_text = !empty($item['departures']) ? ': ' . implode(' - ', $item['departures']) : '';
+			$analytics_destination = wp_strip_all_tags($destination);
+			$analytics_departure_times = !empty($item['departures']) ? implode(', ', array_map('wp_strip_all_tags', $item['departures'])) : '';
+			$analytics_transport_mode = !empty($item['transport_mode']) ? $item['transport_mode'] : (!empty($item['popup_departure']) ? 'train' : 'bus');
+			$analytics_direction = isset($item['direction']) ? $item['direction'] : (isset($item['direction_type']) ? $item['direction_type'] : (isset($item['popup_departure']['direction']) ? $item['popup_departure']['direction'] : ''));
+			$analytics_service_ref = isset($item['line_ref']) ? $item['line_ref'] : (isset($item['direction']) ? $item['direction'] : (isset($item['popup_departure']['lineRef']) ? $item['popup_departure']['lineRef'] : ''));
 			if (!empty($item['platform']) && !empty($item['departures']) && strpos($departure_text, 'ov-platform') === false) {
 				$plat_label = $item['platform'];
-				if (!preg_match('/^(?:perron|spoor)\b/i', $plat_label)) {
+				if (!preg_match('/^(?:perron)\b/i', $plat_label)) {
 					$plat_label = 'perron ' . $plat_label;
 				}
 				$departure_text .= ' <span class="ov-platform" style="color: #555; margin-left: 6px;">' . esc_html($plat_label) . '</span>';
@@ -4414,14 +5849,80 @@ private static function parse_assignment(XMLReader $reader) {
 			);
 			$destination_html = wp_kses($destination, $allowed_html);
 			$departure_html = wp_kses($departure_text, $allowed_html);
+			$composition = isset($item['composition']) && is_array($item['composition']) ? $item['composition'] : array();
+			$composition_units = array();
+			$all_units_accessible = !empty($composition);
+			foreach ($composition as $unit) {
+				if (!is_array($unit)) {
+					continue;
+				}
+				$unit_type = isset($unit['type']) ? trim((string) $unit['type']) : '';
+				$unit_designation = isset($unit['designation']) ? trim((string) $unit['designation']) : '';
+				// MaterieelDeelID identifies the InfoPlus record; MaterieelNummer
+				// is the physical unit number shown as the trainset number.
+				$unit_number = isset($unit['number']) ? trim((string) $unit['number']) : '';
+				$unit_label = trim(implode(' ', array_filter(
+					array($unit_type, $unit_designation, $unit_number),
+					function ($value) {
+						return $value !== '';
+					}
+				)));
+				if ($unit_label === '') {
+					continue;
+				}
+				$composition_units[] = array(
+					'label' => $unit_label,
+					'image_url' => isset($unit['image_url']) ? trim((string) $unit['image_url']) : '',
+					'image_alt' => isset($unit['image_alt']) ? trim((string) $unit['image_alt']) : $unit_label,
+				);
+				if (empty($unit['accessible']) || !in_array(strtoupper((string) $unit['accessible']), array('J', 'JA', 'Y', 'YES', 'TRUE', '1'), true)) {
+					$all_units_accessible = false;
+				}
+			}
+			if (empty($composition_units)) {
+				$all_units_accessible = false;
+			}
+			$train_details = isset($item['virtual_train_details']) && is_array($item['virtual_train_details']) ? $item['virtual_train_details'] : array();
+			$expected_crowd = isset($train_details['crowd']) && is_scalar($train_details['crowd']) ? trim((string) $train_details['crowd']) : '';
 			?>
 			<div class="ovhi-item">
-				<a class="ovhi-badge" href="<?php echo esc_url($schedule_url); ?>" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;">
+				<a class="ovhi-badge" data-analytics-event="departure_schedule_click" data-analytics-line-or-connection="<?php echo esc_attr($item['public_code']); ?>" data-analytics-service-ref="<?php echo esc_attr($analytics_service_ref); ?>" data-analytics-destination="<?php echo esc_attr($analytics_destination); ?>" data-analytics-direction="<?php echo esc_attr($analytics_direction); ?>" data-analytics-transport-mode="<?php echo esc_attr($analytics_transport_mode); ?>" data-analytics-departure-times="<?php echo esc_attr($analytics_departure_times); ?>" href="<?php echo esc_url($schedule_url); ?>" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;">
 					<?php echo esc_html($item['public_code']); ?>
 				</a>
-				<span class="ovhi-content">
-					<a class="ovhi-destination" href="<?php echo esc_url($schedule_url); ?>"><?php echo $destination_html . $departure_html; ?></a>
-				</span>
+				<div class="ovhi-content">
+					<a class="ovhi-destination" data-analytics-event="departure_schedule_click" data-analytics-line-or-connection="<?php echo esc_attr($item['public_code']); ?>" data-analytics-service-ref="<?php echo esc_attr($analytics_service_ref); ?>" data-analytics-destination="<?php echo esc_attr($analytics_destination); ?>" data-analytics-direction="<?php echo esc_attr($analytics_direction); ?>" data-analytics-transport-mode="<?php echo esc_attr($analytics_transport_mode); ?>" data-analytics-departure-times="<?php echo esc_attr($analytics_departure_times); ?>" href="<?php echo esc_url($schedule_url); ?>"><?php echo $destination_html . $departure_html; ?></a>
+					<?php if (!empty($composition_units) || $expected_crowd !== '') : ?>
+						<div class="ovhi-consist" role="group" aria-label="Treininformatie">
+							<?php if (!empty($composition_units)) : ?>
+								<?php if ($schedule_url !== '') : ?>
+								<a class="ovhi-consist-visual ovhi-consist-link" data-analytics-event="departure_schedule_click" data-analytics-line-or-connection="<?php echo esc_attr($item['public_code']); ?>" data-analytics-service-ref="<?php echo esc_attr($analytics_service_ref); ?>" data-analytics-destination="<?php echo esc_attr($analytics_destination); ?>" data-analytics-direction="<?php echo esc_attr($analytics_direction); ?>" data-analytics-transport-mode="<?php echo esc_attr($analytics_transport_mode); ?>" data-analytics-departure-times="<?php echo esc_attr($analytics_departure_times); ?>" href="<?php echo esc_url($schedule_url); ?>" aria-label="Treinsamenstelling van <?php echo esc_attr($analytics_destination); ?>, open de treindienstregeling">
+								<?php else : ?>
+								<div class="ovhi-consist-visual" aria-hidden="true">
+								<?php endif; ?>
+									<?php foreach ($composition_units as $index => $unit_display) : ?>
+										<?php if ($index > 0) : ?><span class="ovhi-consist-coupler"></span><?php endif; ?>
+										<span class="ovhi-consist-unit">
+											<?php if ($unit_display['image_url'] !== '') : ?>
+												<img class="ovhi-consist-image" src="<?php echo esc_url($unit_display['image_url']); ?>" alt="<?php echo esc_attr($unit_display['image_alt']); ?>" loading="lazy" decoding="async" />
+											<?php endif; ?>
+											<span class="ovhi-consist-label"><?php echo esc_html($unit_display['label']); ?></span>
+										</span>
+									<?php endforeach; ?>
+								<?php if ($schedule_url !== '') : ?>
+								</a>
+								<?php else : ?>
+								</div>
+								<?php endif; ?>
+							<?php endif; ?>
+							<?php if ($all_units_accessible || $expected_crowd !== '') : ?>
+								<div class="ovhi-consist-status">
+									<?php if ($all_units_accessible) : ?><span class="ovhi-consist-accessible">Rolstoeltoegankelijk</span><?php endif; ?>
+									<?php if ($expected_crowd !== '') : ?><span class="ovhi-consist-crowd">Verwachte drukte: <strong><?php echo esc_html($expected_crowd); ?></strong></span><?php endif; ?>
+								</div>
+							<?php endif; ?>
+						</div>
+					<?php endif; ?>
+				</div>
 			</div>
 			<?php
 		}
@@ -5035,16 +6536,69 @@ private static function parse_assignment(XMLReader $reader) {
 		wp_enqueue_style(self::FRONTEND_STYLE);
 		wp_add_inline_style(
 			self::FRONTEND_STYLE,
-			'.ovhi-list{display:block;max-width:100%;}
+			'.ovhi-list{display:block;max-width:100%;container-name:ovhi-list;container-type:inline-size;}
+			.ovhi-ground-transport{display:grid;grid-template-columns:minmax(0,1fr);gap:0 24px;min-width:0;}
+			.ovhi-service-group{min-width:0;}
 			.ovhi-heading{font-family:circularstd-bold,sans-serif;font-size:18px;line-height:1.35;color:#861121;margin:0 0 10px;}
-			.ovhi-item{display:flex;align-items:center;gap:10px;min-width:0;max-width:100%;width:100%;margin:0 0 10px;}
-			.ovhi-badge{width:32px;height:32px;min-width:32px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-family:circularstd-bold,sans-serif;font-size:14px;line-height:1;text-align:center;box-sizing:border-box;padding:0 4px;text-decoration:none;}
-			.ovhi-content{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0;}
+			.ovhi-item{display:grid;grid-template-columns:32px minmax(0,1fr);align-items:start;gap:10px;min-width:0;max-width:100%;width:100%;margin:0 0 18px;}
+			.ovhi-badge{width:32px;height:32px;min-width:32px;margin-top:1px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-family:circularstd-bold,sans-serif;font-size:14px;line-height:1;text-align:center;box-sizing:border-box;padding:0 4px;text-decoration:none;}
+			.ovhi-content{display:block;min-width:0;}
+			.ovhi-consist{display:block;min-width:0;margin-top:5px;color:#444;font-family:Arial,sans-serif;font-size:11px;line-height:1.35;}
+			.ovhi-consist-visual{display:flex;align-items:center;gap:0;max-width:100%;overflow-x:auto;padding:3px 2px 4px;}
+			.ovhi-consist-link{color:inherit;text-decoration:none;cursor:pointer;}
+			.ovhi-consist-link:hover .ovhi-consist-label{text-decoration:underline;}
+			.ovhi-consist-link:focus-visible{outline:2px solid #174a7e;outline-offset:2px;border-radius:3px;}
+			.ovhi-consist-unit{display:inline-flex;flex:0 0 auto;flex-direction:column;align-items:center;gap:1px;min-width:74px;color:#24292e;font-size:9px;font-weight:700;line-height:1.2;text-align:center;}
+			.ovhi-consist-image{display:block;width:auto;max-width:260px;height:44px;object-fit:contain;}
+			.ovhi-consist-label{max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+			.ovhi-consist-coupler{display:block;flex:0 0 10px;height:2px;margin:0 1px 10px;background:#59616b;}
+			.ovhi-consist-accessible{padding:1px 5px;border-radius:8px;background:#e8f3ec;color:#235d35;font-size:10px;}
+			.ovhi-consist-status{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:3px;}
+			.ovhi-consist-crowd{padding:1px 5px;border-radius:8px;background:#fff2df;color:#654600;font-size:10px;}
 			.ovhi-destination{font-family:circularstd-bold,sans-serif;font-size:14px;line-height:1.35;color:#861121;min-width:0;word-break:break-word;text-decoration:none;}
 			.ovhi-departures-link{font-family:circularstd-bold,sans-serif;font-size:16px;line-height:1.35;color:#861121;min-width:0;word-break:break-word;text-decoration:none;}
-			.ovhi-item-link{width:100%;}
+			.ovhi-item-link{display:block;width:100%;}
 			.ovhi-link-spacer{margin:0 0 14px;}
-			@media (max-width: 640px){.ovhi-item{align-items:flex-start;}.ovhi-content{display:block;}}'
+			@container ovhi-list (min-width: 760px){.ovhi-ground-transport{grid-template-columns:repeat(2,minmax(0,1fr));}}
+			@media (max-width: 640px){.ovhi-consist-image{max-width:240px;height:40px;}}'
+		);
+
+		wp_register_script(self::FRONTEND_SCRIPT, false, array(), self::VERSION, true);
+		wp_enqueue_script(self::FRONTEND_SCRIPT);
+		wp_add_inline_script(
+			self::FRONTEND_SCRIPT,
+			"(function(){
+				function trackEvent(name,params){
+					if(typeof window.gtag==='function'){
+						window.gtag('event',name,params);
+						return;
+					}
+					var dataLayer=window.dataLayer=window.dataLayer||[];
+					var eventData={event:name};
+					Object.keys(params||{}).forEach(function(key){eventData[key]=params[key];});
+					dataLayer.push(eventData);
+				}
+				document.addEventListener('click',function(event){
+					var target=event.target&&event.target.closest?event.target:null;
+					if(!target){return;}
+					var link=target.closest('[data-analytics-event]');
+					if(!link){return;}
+					var name=link.dataset.analyticsEvent;
+					if(name==='departure_schedule_click'){
+						trackEvent(name,{
+							transit_product:'ov_halte_importer',
+							line_or_connection:link.dataset.analyticsLineOrConnection||'',
+							service_ref:link.dataset.analyticsServiceRef||'',
+							destination:link.dataset.analyticsDestination||'',
+							direction:link.dataset.analyticsDirection||'',
+							transport_mode:link.dataset.analyticsTransportMode||'',
+							departure_times:link.dataset.analyticsDepartureTimes||''
+						});
+					}else if(name==='actual_departures_click'){
+						trackEvent(name,{transit_product:'ov_halte_importer'});
+					}
+				});
+			})();"
 		);
 	}
 
@@ -5073,6 +6627,222 @@ private static function parse_assignment(XMLReader $reader) {
 		}
 
 		return $files;
+	}
+
+	/**
+	 * Ruim oude ovhi_ns_vt transients uit wp_options in kleine batches op.
+	 */
+	public static function maybe_cleanup_legacy_db_transients() {
+		if (get_option('ovhi_legacy_transients_cleaned_v1') === '1') {
+			return;
+		}
+		global $wpdb;
+		$like_val = $wpdb->esc_like('_transient_ovhi_ns_vt_') . '%';
+		$like_timeout = $wpdb->esc_like('_transient_timeout_ovhi_ns_vt_') . '%';
+		$like_uic = $wpdb->esc_like('_transient_ovhi_ns_station_uic_') . '%';
+		$like_uic_timeout = $wpdb->esc_like('_transient_timeout_ovhi_ns_station_uic_') . '%';
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options}
+				 WHERE option_name LIKE %s
+				    OR option_name LIKE %s
+				    OR option_name LIKE %s
+				    OR option_name LIKE %s
+				 LIMIT 1000",
+				$like_val,
+				$like_timeout,
+				$like_uic,
+				$like_uic_timeout
+			)
+		);
+		if ($deleted === 0) {
+			update_option('ovhi_legacy_transients_cleaned_v1', '1', false);
+		}
+	}
+
+	private static function get_cache_dir() {
+		static $resolved = null;
+		if ($resolved !== null) {
+			return $resolved;
+		}
+		$candidates = array();
+		if (defined('WP_CONTENT_DIR')) {
+			$candidates[] = rtrim(WP_CONTENT_DIR, '/\\') . '/cache/ovalino/ovhi';
+		}
+		if (function_exists('get_temp_dir')) {
+			$candidates[] = rtrim(get_temp_dir(), '/\\') . '/ovalino-cache/ovhi';
+		}
+		foreach ($candidates as $dir) {
+			if (!is_dir($dir)) {
+				wp_mkdir_p($dir);
+			}
+			if (is_dir($dir) && is_writable($dir)) {
+				$parent = dirname($dir);
+				if (is_dir($parent) && is_writable($parent)) {
+					if (!file_exists($parent . '/.htaccess')) {
+						@file_put_contents($parent . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+					}
+					if (!file_exists($parent . '/index.php')) {
+						@file_put_contents($parent . '/index.php', "<?php\n// Silence is golden.\n");
+					}
+				}
+				if (!file_exists($dir . '/index.php')) {
+					@file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n");
+				}
+				$resolved = $dir;
+				return $resolved;
+			}
+		}
+		$resolved = '';
+		return $resolved;
+	}
+
+	private static function cache_get($key) {
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_get($key, 'ovalino_ovhi');
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		if (!is_file($file)) {
+			return false;
+		}
+		$raw = @file_get_contents($file);
+		if (!is_string($raw) || $raw === '') {
+			return false;
+		}
+		$payload = json_decode($raw, true);
+		if (!is_array($payload) || !array_key_exists('expires', $payload) || !array_key_exists('data', $payload)) {
+			@unlink($file);
+			return false;
+		}
+		$expires = (int) $payload['expires'];
+		if ($expires > 0 && $expires < time()) {
+			@unlink($file);
+			return false;
+		}
+		return $payload['data'];
+	}
+
+	private static function cache_set($key, $value, $ttl) {
+		$ttl = max(1, (int) $ttl);
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_set($key, $value, 'ovalino_ovhi', $ttl);
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+		$json = wp_json_encode(
+			array(
+				'expires' => time() + $ttl,
+				'data' => $value,
+			),
+			$flags
+		);
+		if (!is_string($json) || $json === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		$tmp = $file . '.' . uniqid('', true) . '.tmp';
+		$ok = (@file_put_contents($tmp, $json, LOCK_EX) !== false);
+		if ($ok) {
+			if (!@rename($tmp, $file)) {
+				@unlink($tmp);
+				$ok = (@file_put_contents($file, $json, LOCK_EX) !== false);
+			}
+		} else {
+			@unlink($tmp);
+		}
+		self::maybe_gc_cache_dir($dir);
+		return $ok;
+	}
+
+	private static function cache_get_binary($key, $ttl) {
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_get($key, 'ovalino_ovhi');
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.bin';
+		if (!is_file($file)) {
+			return false;
+		}
+		$mtime = @filemtime($file);
+		if (!$mtime || ($mtime + (int) $ttl) < time()) {
+			@unlink($file);
+			return false;
+		}
+		$raw = @file_get_contents($file);
+		return (is_string($raw) && $raw !== '') ? $raw : false;
+	}
+
+	private static function cache_set_binary($key, $bytes, $ttl) {
+		$ttl = max(1, (int) $ttl);
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_set($key, $bytes, 'ovalino_ovhi', $ttl);
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.bin';
+		$tmp = $file . '.' . uniqid('', true) . '.tmp';
+		$ok = (@file_put_contents($tmp, $bytes, LOCK_EX) !== false);
+		if ($ok) {
+			if (!@rename($tmp, $file)) {
+				@unlink($tmp);
+				$ok = (@file_put_contents($file, $bytes, LOCK_EX) !== false);
+			}
+		} else {
+			@unlink($tmp);
+		}
+		return $ok;
+	}
+
+	private static function maybe_gc_cache_dir($dir) {
+		$marker = $dir . '/.gc_last';
+		$now = time();
+		if (is_file($marker) && ($now - (int) @filemtime($marker)) < 300) {
+			return;
+		}
+		@touch($marker);
+		$files = @glob($dir . '/*.json');
+		if (is_array($files)) {
+			foreach ($files as $file) {
+				$fh = @fopen($file, 'rb');
+				if (!$fh) {
+					continue;
+				}
+				$head = @fread($fh, 48);
+				@fclose($fh);
+				if (is_string($head) && preg_match('/^\{"expires":(\d+)/', $head, $matches)) {
+					$expires = (int) $matches[1];
+					if ($expires > 0 && $expires < $now) {
+						@unlink($file);
+					}
+				} else {
+					$mtime = @filemtime($file);
+					if ($mtime && ($now - $mtime) > DAY_IN_SECONDS) {
+						@unlink($file);
+					}
+				}
+			}
+		}
+		$bin_files = @glob($dir . '/*.bin');
+		if (is_array($bin_files)) {
+			foreach ($bin_files as $bin_file) {
+				$mtime = @filemtime($bin_file);
+				if ($mtime && ($now - $mtime) > WEEK_IN_SECONDS) {
+					@unlink($bin_file);
+				}
+			}
+		}
 	}
 }
 

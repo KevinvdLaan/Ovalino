@@ -176,14 +176,47 @@
 
 .ovrp-wheelchair-status svg,
 .ovrp-facility-icon svg {
-	width: 19px;
-	height: 19px;
+	width: 19px !important;
+	height: 19px !important;
+	max-width: 19px !important;
+	max-height: 19px !important;
+	display: block;
 	flex: 0 0 auto;
 	fill: none;
 	stroke: currentColor;
 	stroke-width: 1.8;
 	stroke-linecap: round;
 	stroke-linejoin: round;
+}
+
+.ovrp-facility-filter {
+	padding: 10px 12px;
+	border-radius: 6px !important;
+	color: #861121;
+	font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.ovrp-facility-filter-title,
+.ovrp-facility-filter label {
+	display: block;
+	white-space: nowrap;
+}
+
+.ovrp-facility-filter-title {
+	margin-bottom: 4px;
+	font-size: 13px;
+}
+
+.ovrp-facility-filter label {
+	cursor: pointer;
+}
+
+.ovrp-facility-filter input {
+	margin: 0 5px 0 0;
+	accent-color: #861121;
+	vertical-align: middle;
 }
 
 /* Responsive adjustments */

@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: OV Reisplanner
- * Description: Eenvoudige statische reisplanner op basis van OV Halte Importer en OV Trein Dienstregeling.
- * Version: 0.3.2
+ * Description: Snelle, accurate en logische reisplanner op basis van OV Halte Importer en OV Trein Dienstregeling.
+ * Version: 2.0.0
  * Author: Kevin van der Laan
  * License: GPL-2.0-or-later
  * Requires Plugins: ov-halte-importer, ov-trein-dienstregeling
@@ -13,13 +13,16 @@ if (!defined('ABSPATH')) {
 }
 
 class OV_Reisplanner {
-	const VERSION = '0.3.2';
+	const VERSION = '2.0.0';
 	const FRONTEND_STYLE = 'ovrp-frontend';
-	const SERVICE_DAY_START_SECONDS = 14400;
-	const DEFAULT_MIN_TRANSFER_SECONDS = 240;
-	const LEG_SQL_LIMIT_MULTIPLIER = 12;
-	const LEG_SQL_LIMIT_MAX = 800;
-	const INDEX_VERSION = '20260531-1';
+	const SERVICE_DAY_START_SECONDS = 14400; // 04:00 AM
+	const DEFAULT_MIN_TRANSFER_SECONDS = 240; // 4 minuten
+	const REALTIME_DEPARTURE_LOOKBACK_SECONDS = 3600;
+	const MAX_TRANSFER_DISTANCE_METERS = 500;
+	const MAX_NAMED_TRANSFER_DISTANCE_METERS = 1200;
+	const INDEX_VERSION = '20261023-1';
+	const ROUTING_VERSION = '20261023-4';
+
 	const REGIONAL_TOWNS = array(
 		'Aalden', 'Alteveer', 'Annen', 'Appelscha', 'Assen', 'Baflo', 'Barger-Compascuum', 'Beilen', 'Borger',
 		'Bourtange', 'Coevorden', 'Delfzijl', 'De Punt', 'Diever', 'Dwingeloo', 'Eelde', 'Eelderwolde', 'Eemshaven',
@@ -34,6 +37,17 @@ class OV_Reisplanner {
 		add_shortcode('ov_reisplanner', array(__CLASS__, 'render_shortcode'));
 		add_action('wp_ajax_ovrp_autocomplete', array(__CLASS__, 'ajax_autocomplete'));
 		add_action('wp_ajax_nopriv_ovrp_autocomplete', array(__CLASS__, 'ajax_autocomplete'));
+		add_action('wp_ajax_ovrp_node_index', array(__CLASS__, 'ajax_node_index'));
+		add_action('wp_ajax_nopriv_ovrp_node_index', array(__CLASS__, 'ajax_node_index'));
+		add_action('wp_ajax_ovrp_route_details', array(__CLASS__, 'ajax_route_details'));
+		add_action('wp_ajax_nopriv_ovrp_route_details', array(__CLASS__, 'ajax_route_details'));
+		add_action('wp_ajax_ovrp_plan', array(__CLASS__, 'ajax_plan'));
+		add_action('wp_ajax_nopriv_ovrp_plan', array(__CLASS__, 'ajax_plan'));
+		add_action('updated_option_ovhi_import_info', array(__CLASS__, 'invalidate_route_data_caches'), 10, 3);
+		add_action('updated_option_ovtd_import_info', array(__CLASS__, 'invalidate_route_data_caches'), 10, 3);
+		add_action('ovrp_remove_legacy_route_graph', array(__CLASS__, 'remove_legacy_route_graph'));
+		add_action('admin_init', array(__CLASS__, 'maybe_cleanup_legacy_db_transients'));
+		self::maybe_schedule_legacy_graph_cleanup();
 	}
 
 	private static function table($prefix, $suffix) {
@@ -45,6 +59,36 @@ class OV_Reisplanner {
 		global $wpdb;
 		$table = self::table($prefix, $suffix);
 		return (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table));
+	}
+
+	private static function maybe_schedule_legacy_graph_cleanup() {
+		if (get_option('ovrp_graph_cleanup_version') === self::ROUTING_VERSION) {
+			return;
+		}
+		if (!wp_next_scheduled('ovrp_remove_legacy_route_graph')) {
+			wp_schedule_single_event(time() + 10, 'ovrp_remove_legacy_route_graph');
+		}
+	}
+
+	public static function invalidate_route_data_caches($option = '', $old_value = null, $value = null) {
+		$nodes_key = 'ovrp_nodes_' . self::VERSION . '_' . self::ROUTING_VERSION;
+		$transfer_key = 'ovrp_auto_transfer_map_' . self::VERSION . '_' . self::ROUTING_VERSION;
+		self::cache_delete($nodes_key);
+		self::cache_delete($transfer_key);
+		delete_transient($nodes_key);
+		delete_transient($transfer_key);
+	}
+
+	public static function remove_legacy_route_graph() {
+		global $wpdb;
+		$legacy_table = $wpdb->prefix . 'ovrp_route_edges';
+		$exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $legacy_table));
+		if ($exists) {
+			$wpdb->query('DROP TABLE ' . $legacy_table);
+		}
+		delete_option('ovrp_graph_version');
+		delete_option('ovrp_graph_built_at');
+		update_option('ovrp_graph_cleanup_version', self::ROUTING_VERSION, false);
 	}
 
 	private static function dependencies_available() {
@@ -98,12 +142,95 @@ class OV_Reisplanner {
 		$wpdb->query('ALTER TABLE ' . $table . ' ADD INDEX ' . $index_name . ' ' . $columns_sql);
 	}
 
+	/* =========================================================================
+	   NODE & HALTE MANAGEMENT
+	   ========================================================================= */
+
+	public static function get_nodes() {
+		global $wpdb;
+		static $memory_cache = null;
+		if (is_array($memory_cache)) {
+			return $memory_cache;
+		}
+
+		$cache_key = 'ovrp_nodes_' . self::VERSION . '_' . self::ROUTING_VERSION;
+		$cached = self::cache_get($cache_key);
+		if (is_array($cached)) {
+			$memory_cache = $cached;
+			return $cached;
+		}
+
+		$nodes = array();
+
+		// 1. Bus haltes (stopplaces met actieve lijnen)
+		if (self::table_exists('ovhi', 'stopplaces') && self::table_exists('ovhi', 'quays') && self::table_exists('ovhi', 'assignments') && self::table_exists('ovhi', 'stop_offsets')) {
+			$sql = '
+				SELECT sp.stopplace_code, sp.stopplace_name, sp.town, sp.latitude, sp.longitude
+				FROM ' . self::table('ovhi', 'stopplaces') . ' sp
+				WHERE sp.stopplace_code IN (
+					SELECT DISTINCT q.stopplace_code
+					FROM ' . self::table('ovhi', 'quays') . ' q
+					INNER JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.quay_code = q.quay_code
+					INNER JOIN ' . self::table('ovhi', 'stop_offsets') . ' so ON so.scheduled_stop_point_ref = ass.scheduled_stop_point_ref
+				)
+				ORDER BY sp.stopplace_name ASC, sp.town ASC
+			';
+			$rows = $wpdb->get_results($sql, ARRAY_A);
+			if ($rows) {
+				foreach ($rows as $row) {
+					$name = trim((string) $row['stopplace_name']);
+					$place = trim((string) $row['town']);
+					$node = array(
+						'mode' => 'bus',
+						'ref' => (string) $row['stopplace_code'],
+						'name' => $name !== '' ? $name : (string) $row['stopplace_code'],
+						'place' => $place,
+						'latitude' => (float) $row['latitude'],
+						'longitude' => (float) $row['longitude'],
+						'label' => self::format_node_label($name, (string) $row['stopplace_code']),
+					);
+					$nodes[self::node_key($node)] = $node;
+				}
+			}
+		}
+
+		// 2. Treinstations
+		if (self::table_exists('ovtd', 'stations') && self::table_exists('ovtd', 'journey_stops')) {
+			$sql = '
+				SELECT DISTINCT s.station_code, s.station_name, s.x, s.y
+				FROM ' . self::table('ovtd', 'stations') . ' s
+				INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' js ON js.station_code = s.station_code
+				ORDER BY s.station_name ASC
+			';
+			$rows = $wpdb->get_results($sql, ARRAY_A);
+			if ($rows) {
+				foreach ($rows as $row) {
+					$name = trim((string) $row['station_name']);
+					$place = self::station_place_name($name);
+					$coords = self::rd_to_wgs84((int) $row['x'], (int) $row['y']);
+					$node = array(
+						'mode' => 'train',
+						'ref' => strtolower((string) $row['station_code']),
+						'name' => $name !== '' ? $name : strtoupper((string) $row['station_code']),
+						'place' => $place,
+						'latitude' => $coords['lat'],
+						'longitude' => $coords['lon'],
+						'label' => self::format_node_label($name, (string) $row['station_code']),
+					);
+					$nodes[self::node_key($node)] = $node;
+				}
+			}
+		}
+
+		$memory_cache = $nodes;
+		self::cache_set($cache_key, $nodes, DAY_IN_SECONDS);
+		return $nodes;
+	}
+
 	public static function ajax_autocomplete() {
 		nocache_headers();
-
 		$query = isset($_GET['q']) ? sanitize_text_field(wp_unslash($_GET['q'])) : '';
 		$normalized = self::normalize_search_text($query);
-
 		if ($normalized === '') {
 			wp_send_json_success(array());
 		}
@@ -118,9 +245,9 @@ class OV_Reisplanner {
 			$type = $node['mode'] === 'train' ? 'Station' : 'Bushalte';
 
 			$search_text = self::normalize_search_text($name . ' ' . $place . ' ' . $type);
-			$name_normalized = self::normalize_search_text($name);
+			$name_norm = self::normalize_search_text($name);
 
-			if (strpos($search_text, $normalized) !== false || strpos($name_normalized, $normalized) === 0) {
+			if (strpos($search_text, $normalized) !== false || strpos($name_norm, $normalized) === 0) {
 				$matches[] = array(
 					self::node_value($node),
 					$name,
@@ -136,1752 +263,2016 @@ class OV_Reisplanner {
 		wp_send_json_success($matches);
 	}
 
-	public static function render_shortcode($atts) {
-		$atts = shortcode_atts(
-			array(
-				'limit' => 3,
-				'min_transfer' => 3,
-				'max_transfers' => 5,
-				'transfers' => '',
-			),
-			$atts,
-			'ov_reisplanner'
-		);
+	public static function ajax_node_index() {
+		$bus_info = get_option('ovhi_import_info', array());
+		$train_info = get_option('ovtd_import_info', array());
+		$bus_rev = is_array($bus_info) && isset($bus_info['imported_at']) ? (string) $bus_info['imported_at'] : '';
+		$train_rev = is_array($train_info) && isset($train_info['imported_at']) ? (string) $train_info['imported_at'] : '';
+		$version = md5(self::VERSION . '|' . self::ROUTING_VERSION . '|' . $bus_rev . '|' . $train_rev);
+		$cache_key = 'ovrp_node_index_' . $version;
+		$nodes = self::cache_get($cache_key);
 
-		if (!self::dependencies_available()) {
-			return '<p>De reisplanner heeft eerst geimporteerde halte- en treindata nodig.</p>';
+		if (!is_array($nodes)) {
+			$nodes = array();
+			foreach (self::get_nodes() as $node) {
+				$name = isset($node['name']) ? (string) $node['name'] : (string) $node['label'];
+				$place = isset($node['place']) ? (string) $node['place'] : '';
+				$type = $node['mode'] === 'train' ? 'Station' : 'Bushalte';
+				$nodes[] = array(
+					self::node_value($node),
+					$name,
+					$type,
+					$place,
+					self::normalize_search_text($name),
+					self::normalize_search_text($name . ' ' . $place . ' ' . $type),
+				);
+			}
+			self::cache_set($cache_key, $nodes, DAY_IN_SECONDS);
 		}
+
+		wp_send_json_success(array('version' => $version, 'nodes' => $nodes));
+	}
+
+	/* =========================================================================
+	   INSTANT AJAX ROUTING ENDPOINT
+	   ========================================================================= */
+
+	public static function ajax_plan() {
+		check_ajax_referer('ovrp_plan_nonce', 'nonce');
 		self::maybe_add_runtime_indexes();
+		$from_val = isset($_POST['from']) ? sanitize_text_field(wp_unslash($_POST['from'])) : '';
+		$to_val = isset($_POST['to']) ? sanitize_text_field(wp_unslash($_POST['to'])) : '';
+		$when_val = isset($_POST['when']) ? sanitize_text_field(wp_unslash($_POST['when'])) : self::default_when_value();
+		$limit = isset($_POST['limit']) ? max(1, min(10, (int) $_POST['limit'])) : 3;
+		$page = isset($_POST['page']) ? max(0, (int) $_POST['page']) : 0;
+		$min_transfer_min = isset($_POST['min_transfer']) ? max(1, (int) $_POST['min_transfer']) : 3;
+		$max_transfers = isset($_POST['max_transfers']) ? max(0, min(4, (int) $_POST['max_transfers'])) : 4;
+		$custom_transfers = isset($_POST['transfers']) ? sanitize_text_field(wp_unslash($_POST['transfers'])) : '';
 
-		$from_value = isset($_GET['ovrp_from']) ? sanitize_text_field(wp_unslash($_GET['ovrp_from'])) : '';
-		$to_value = isset($_GET['ovrp_to']) ? sanitize_text_field(wp_unslash($_GET['ovrp_to'])) : '';
-		$when_value = isset($_GET['ovrp_when']) ? sanitize_text_field(wp_unslash($_GET['ovrp_when'])) : self::default_when_value();
-		$from = self::parse_node_value($from_value);
-		$to = self::parse_node_value($to_value);
-		$page_size = max(1, min(10, (int) $atts['limit']));
-		$page = isset($_GET['ovrp_page']) ? max(0, (int) $_GET['ovrp_page']) : 0;
-		$request_limit = min(80, (($page + 1) * $page_size) + 1);
-		$min_transfer_seconds = max(self::DEFAULT_MIN_TRANSFER_SECONDS, ((int) $atts['min_transfer']) * MINUTE_IN_SECONDS);
-		$max_transfers = max(0, min(2, (int) $atts['max_transfers']));
+		$from = self::parse_node_value($from_val);
+		$to = self::parse_node_value($to_val);
 
-		self::enqueue_frontend_style();
-
-		$output = '<div class="ovrp-wrapper">';
-		$output .= self::render_form($from_value, $to_value, $when_value);
-		$output .= self::render_autocomplete_script();
-
-		if ($from && $to && self::node_key($from) === self::node_key($to)) {
-			$output .= '<p>Kies twee verschillende haltes of stations.</p>';
-		} elseif ($from && $to) {
-			$transfer_map = self::merge_transfer_maps(
-				self::build_auto_transfer_map(),
-				self::parse_transfer_map((string) $atts['transfers'])
-			);
-			$after_timestamp = self::parse_when_timestamp($when_value);
-			$itineraries = self::plan($from, $to, $after_timestamp, $request_limit, $min_transfer_seconds, $max_transfers, $transfer_map);
-			$output .= self::render_results($itineraries, array(), $min_transfer_seconds, $page, $page_size);
+		if (!$from || !$to) {
+			wp_send_json_error(array('message' => 'Selecteer een geldig vertrek- en bestemmingspunt.'));
+		}
+		if (self::node_key($from) === self::node_key($to)) {
+			wp_send_json_error(array('message' => 'Vertrek- en aankomstlocatie kunnen niet hetzelfde zijn.'));
 		}
 
-		$output .= '</div>';
-		return $output;
+		$transfer_map = self::merge_transfer_maps(
+			self::build_auto_transfer_map(),
+			self::parse_transfer_map($custom_transfers)
+		);
+		$after_timestamp = self::parse_when_timestamp($when_val);
+		$min_transfer_seconds = max(self::DEFAULT_MIN_TRANSFER_SECONDS, $min_transfer_min * MINUTE_IN_SECONDS);
+		$request_limit = min(60, (($page + 1) * $limit) + 1);
+
+		$search = self::route_search_service(
+			$from,
+			$to,
+			$after_timestamp,
+			$request_limit,
+			$min_transfer_seconds,
+			$max_transfers,
+			$transfer_map
+		);
+
+		$html = self::render_results($search['itineraries'], array(), $min_transfer_seconds, $page, $limit);
+		wp_send_json_success(array(
+			'html' => $html,
+			'count' => count($search['itineraries']),
+			'cached' => !empty($search['cached']),
+		));
 	}
 
-	private static function get_nodes() {
-		global $wpdb;
-		static $memory_cache = null;
-		if (is_array($memory_cache)) {
-			return $memory_cache;
-		}
+	/* =========================================================================
+	   ROUTE SERVICE & CACHING
+	   ========================================================================= */
 
-		$cache_key = 'ovrp_nodes_' . self::VERSION;
-		$cached = get_transient($cache_key);
+	private static function route_search_service(array $from, array $to, $after_timestamp, $limit, $min_transfer_seconds, $max_transfers, array $transfer_map) {
+		$cache_key = self::route_cache_key($from, $to, $after_timestamp, $limit, $min_transfer_seconds, $max_transfers, $transfer_map);
+		$cached = self::cache_get($cache_key);
 		if (is_array($cached)) {
-			$memory_cache = $cached;
-			return $cached;
-		}
-
-		$nodes = array();
-
-		if (self::table_exists('ovhi', 'stopplaces')) {
-			$rows = $wpdb->get_results(
-				'
-				SELECT DISTINCT sp.stopplace_code, sp.stopplace_name, sp.town
-				FROM ' . self::table('ovhi', 'stopplaces') . ' sp
-				INNER JOIN ' . self::table('ovhi', 'quays') . ' q ON q.stopplace_code = sp.stopplace_code
-				INNER JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.quay_code = q.quay_code
-				WHERE EXISTS (
-					SELECT 1
-					FROM ' . self::table('ovhi', 'stop_offsets') . ' so
-					INNER JOIN ' . self::table('ovhi', 'journeys') . ' j
-						ON j.service_journey_pattern_ref = so.service_journey_pattern_ref
-						AND j.time_demand_type_ref = so.time_demand_type_ref
-					WHERE so.scheduled_stop_point_ref = ass.scheduled_stop_point_ref
-					LIMIT 1
-				)
-				AND EXISTS (
-					SELECT 1
-					FROM ' . self::table('ovhi', 'stop_offsets') . ' so_current
-					INNER JOIN ' . self::table('ovhi', 'stop_offsets') . ' so_regional
-						ON so_regional.service_journey_pattern_ref = so_current.service_journey_pattern_ref
-					INNER JOIN ' . self::table('ovhi', 'assignments') . ' ass_regional
-						ON ass_regional.scheduled_stop_point_ref = so_regional.scheduled_stop_point_ref
-					INNER JOIN ' . self::table('ovhi', 'quays') . ' q_regional
-						ON q_regional.quay_code = ass_regional.quay_code
-					INNER JOIN ' . self::table('ovhi', 'stopplaces') . ' sp_regional
-						ON sp_regional.stopplace_code = q_regional.stopplace_code
-					WHERE so_current.scheduled_stop_point_ref = ass.scheduled_stop_point_ref
-						AND ' . self::regional_town_sql('sp_regional.town') . '
-					LIMIT 1
-				)
-				ORDER BY sp.stopplace_name ASC, sp.town ASC
-				',
-				ARRAY_A
+			return array(
+				'itineraries' => $cached,
+				'cache_key' => $cache_key,
+				'cached' => true,
 			);
-			foreach ($rows as $row) {
-				$name = trim((string) $row['stopplace_name']);
-				$place = trim((string) $row['town']);
-				$node = array(
-					'mode' => 'bus',
-					'ref' => (string) $row['stopplace_code'],
-					'name' => $name !== '' ? $name : (string) $row['stopplace_code'],
-					'place' => $place,
-					'label' => self::format_node_label($name, (string) $row['stopplace_code']),
+		}
+
+		// 1. Probeer eerst de razendsnelle VPS/RAPTOR router als deze is ingeschakeld
+		if (class_exists('OV_Reisplanner_VPS_Sync') && OV_Reisplanner_VPS_Sync::is_vps_router_enabled()) {
+			$vps_limit = min(15, max($limit, $limit * 2));
+			$vps_itineraries = OV_Reisplanner_VPS_Sync::plan_via_vps($from, $to, $after_timestamp, $vps_limit, $min_transfer_seconds, $max_transfers);
+			if (is_array($vps_itineraries)) {
+				$vps_itineraries = self::apply_realtime_to_vps_itineraries(
+					$vps_itineraries,
+					$limit,
+					$min_transfer_seconds,
+					$transfer_map
 				);
-				$nodes[self::node_key($node)] = $node;
-			}
-		}
-
-		if (self::table_exists('ovtd', 'stations')) {
-			$rows = $wpdb->get_results(
-				'
-				SELECT DISTINCT s.station_code, s.station_name
-				FROM ' . self::table('ovtd', 'stations') . ' s
-				INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' js ON js.station_code = s.station_code
-				ORDER BY s.station_name ASC
-				',
-				ARRAY_A
-			);
-			foreach ($rows as $row) {
-				$name = trim((string) $row['station_name']);
-				$place = self::station_place_name($name);
-				$node = array(
-					'mode' => 'train',
-					'ref' => strtolower((string) $row['station_code']),
-					'name' => $name !== '' ? $name : strtoupper((string) $row['station_code']),
-					'place' => $place,
-					'label' => self::format_node_label($name, (string) $row['station_code']),
+				self::cache_set($cache_key, $vps_itineraries, 90);
+				return array(
+					'itineraries' => $vps_itineraries,
+					'cache_key' => $cache_key,
+					'cached' => false,
+					'engine' => 'vps',
 				);
-				$nodes[self::node_key($node)] = $node;
 			}
 		}
 
-		$memory_cache = $nodes;
-		set_transient($cache_key, $nodes, DAY_IN_SECONDS);
-		return $nodes;
-	}
+		// 2. Lokale PHP router als VPS niet is ingeschakeld of bij onbereikbaarheid/timeout
+		$itineraries = self::plan_fast($from, $to, $after_timestamp, $limit, $min_transfer_seconds, $max_transfers, $transfer_map);
+		self::cache_set($cache_key, $itineraries, 90);
 
-	private static function render_form($from_value, $to_value, $when_value) {
-		$action = esc_url(remove_query_arg(array('ovrp_from', 'ovrp_to', 'ovrp_when')));
-		$html = '<form class="ovrp-form" method="get" action="' . $action . '">';
-
-		foreach ($_GET as $key => $value) {
-			if (in_array($key, array('ovrp_from', 'ovrp_to', 'ovrp_when', 'ovrp_page'), true) || is_array($value)) {
-				continue;
-			}
-			$html .= '<input type="hidden" name="' . esc_attr($key) . '" value="' . esc_attr(wp_unslash($value)) . '" />';
-		}
-
-		$html .= self::render_node_search('ovrp_from', 'Van', $from_value);
-		$html .= self::render_node_search('ovrp_to', 'Naar', $to_value);
-		$html .= '<label>Vertrek vanaf<input type="datetime-local" name="ovrp_when" value="' . esc_attr($when_value) . '" /></label>';
-		$html .= '<button type="submit">Plan reis</button>';
-		$html .= '</form>';
-		return $html;
-	}
-
-	private static function render_node_search($name, $label, $selected) {
-		$selected_node = self::node_by_value_lazy($selected);
-		$display_value = $selected_node ? $selected_node['name'] : '';
-		$id = 'ovrp-search-' . sanitize_key($name);
-		$suggestions_id = $id . '-suggestions';
-		$html = '<div class="ovrp-search-field">';
-		$html .= '<label for="' . esc_attr($id) . '">' . esc_html($label) . '</label>';
-		$html .= '<input type="hidden" name="' . esc_attr($name) . '" value="' . esc_attr($selected_node ? self::node_value($selected_node) : '') . '" data-ovrp-node-value />';
-		$html .= '<input id="' . esc_attr($id) . '" type="search" value="' . esc_attr($display_value) . '" placeholder="Typ de eerste letters..." autocomplete="off" aria-autocomplete="list" aria-controls="' . esc_attr($suggestions_id) . '" aria-expanded="false" data-ovrp-node-search />';
-		$html .= '<div id="' . esc_attr($suggestions_id) . '" class="ovrp-suggestions" role="listbox" data-ovrp-suggestions hidden></div>';
-		$html .= '</div>';
-		return $html;
-	}
-
-	private static function render_autocomplete_script() {
-		return '<script>
-(function(){
-	function normalize(value){
-		return (value || "").toString().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
-	}
-	function clear(box, state){
-		box.innerHTML = "";
-		box.hidden = true;
-		if (state) {
-			state.activeIndex = -1;
-			state.matches = [];
-		}
-	}
-	document.querySelectorAll(".ovrp-search-field").forEach(function(field){
-		var input = field.querySelector("[data-ovrp-node-search]");
-		var hidden = field.querySelector("[data-ovrp-node-value]");
-		var box = field.querySelector("[data-ovrp-suggestions]");
-		var form = field.closest("form");
-		var state = {
-			matches: [],
-			activeIndex: -1
-		};
-		function nodeValue(node){ return node[0]; }
-		function nodeName(node){ return node[1]; }
-		function nodeType(node){ return node[2]; }
-		function nodePlace(node){ return node[3]; }
-		function selectNode(node){
-			if(!node){ return; }
-			input.value = nodeName(node);
-			hidden.value = nodeValue(node);
-			input.dispatchEvent(new Event("change", {bubbles:true}));
-			hidden.dispatchEvent(new Event("change", {bubbles:true}));
-			clear(box, state);
-			input.setAttribute("aria-expanded", "false");
-		}
-		function suggestionButton(target){
-			return target && target.closest ? target.closest("button[data-index]") : null;
-		}
-		function chooseSuggestion(event){
-			var button = suggestionButton(event.target);
-			if(!button || !box.contains(button)){ return; }
-			event.preventDefault();
-			selectNode(state.matches[parseInt(button.getAttribute("data-index"), 10)]);
-		}
-		function renderMatches(){
-			if(!state.matches.length){ clear(box, state); input.setAttribute("aria-expanded", "false"); return; }
-			box.innerHTML = state.matches.map(function(node, index){
-				var activeClass = index === state.activeIndex ? " class=\"is-active\" aria-selected=\"true\"" : "";
-				return "<button type=\"button\" role=\"option\" data-index=\"" + index + "\"" + activeClass + "><strong>" + escapeHtml(nodeName(node)) + "</strong><span>" + escapeHtml(nodeType(node) + (nodePlace(node) ? " | " + nodePlace(node) : "")) + "</span></button>";
-			}).join("");
-			box.hidden = false;
-			input.setAttribute("aria-expanded", "true");
-		}
-		function updateHighlight(){
-			var buttons = box.querySelectorAll("button");
-			buttons.forEach(function(btn, idx){
-				if(idx === state.activeIndex){
-					btn.classList.add("is-active");
-					btn.setAttribute("aria-selected", "true");
-					btn.scrollIntoView({ block: "nearest" });
-				} else {
-					btn.classList.remove("is-active");
-					btn.removeAttribute("aria-selected");
-				}
-			});
-		}
-		function findTypedMatch(items){
-			var query = normalize(input.value);
-			return items.find(function(node){ return normalize(nodeName(node)) === query; }) || items.find(function(node){ return normalize(nodeName(node)).indexOf(query) === 0; });
-		}
-		var debounceTimeout;
-		input.addEventListener("input", function(){
-			hidden.value = "";
-			var query = input.value.trim();
-			if(query.length < 1){ clear(box, state); input.setAttribute("aria-expanded", "false"); return; }
-			
-			clearTimeout(debounceTimeout);
-			debounceTimeout = setTimeout(function() {
-				var url = "' . esc_url(admin_url('admin-ajax.php')) . '?action=ovrp_autocomplete&q=" + encodeURIComponent(query);
-				fetch(url)
-					.then(function(res){ return res.json(); })
-					.then(function(json){
-						if(json && json.success && Array.isArray(json.data)){
-							state.matches = json.data;
-							state.activeIndex = -1;
-							renderMatches();
-						}
-					})
-					.catch(function(err){ console.error(err); });
-			}, 250);
-		});
-		input.addEventListener("keydown", function(event){
-			var buttons = box.querySelectorAll("button");
-			if(box.hidden || !buttons.length){ return; }
-			
-			if(event.key === "ArrowDown"){
-				event.preventDefault();
-				state.activeIndex = (state.activeIndex + 1) % buttons.length;
-				updateHighlight();
-			} else if(event.key === "ArrowUp"){
-				event.preventDefault();
-				state.activeIndex = (state.activeIndex - 1 + buttons.length) % buttons.length;
-				updateHighlight();
-			} else if(event.key === "Enter"){
-				if(state.activeIndex >= 0 && state.activeIndex < buttons.length){
-					event.preventDefault();
-					selectNode(state.matches[state.activeIndex]);
-				}
-			} else if(event.key === "Escape"){
-				event.preventDefault();
-				clear(box, state);
-				input.setAttribute("aria-expanded", "false");
-			}
-		});
-		box.addEventListener(window.PointerEvent ? "pointerdown" : "mousedown", chooseSuggestion);
-		box.addEventListener("click", chooseSuggestion);
-		input.addEventListener("blur", function(){ setTimeout(function(){ clear(box, state); input.setAttribute("aria-expanded", "false"); }, 150); });
-		if(form){
-			form.addEventListener("submit", function(event){
-				if(hidden.value){ return; }
-				event.preventDefault();
-				var query = input.value.trim();
-				if(!query){ return; }
-				
-				var match = findTypedMatch(state.matches);
-				if(match){
-					selectNode(match);
-					form.submit();
-					return;
-				}
-				
-				var url = "' . esc_url(admin_url('admin-ajax.php')) . '?action=ovrp_autocomplete&q=" + encodeURIComponent(query);
-				fetch(url)
-					.then(function(res){ return res.json(); })
-					.then(function(json){
-						if(json && json.success && Array.isArray(json.data) && json.data.length > 0){
-							var match = findTypedMatch(json.data);
-							if(match){
-								selectNode(match);
-								form.submit();
-							} else {
-								alert("Halte of station niet gevonden. Kies een optie uit de lijst.");
-							}
-						} else {
-							alert("Halte of station niet gevonden. Kies een optie uit de lijst.");
-						}
-					})
-					.catch(function(err){
-						console.error(err);
-						alert("Er is een fout opgetreden bij het zoeken naar de halte.");
-					});
-			});
-		}
-	});
-	var modal;
-	function getModal(){
-		if(modal){return modal;}
-		modal=document.createElement("div");
-		modal.className="ovrp-modal";
-		modal.innerHTML="<div class=\"ovrp-modal-panel\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Volledige reis\"><div class=\"ovrp-modal-head\"><div class=\"ovrp-modal-title\">Volledige reis</div><button type=\"button\" class=\"ovrp-modal-close\" aria-label=\"Sluit venster\">x</button></div><div class=\"ovrp-modal-content\"></div></div>";
-		document.body.appendChild(modal);
-		modal.querySelector(".ovrp-modal-close").addEventListener("click", closeModal);
-		modal.addEventListener("click", function(event){ if(event.target === modal){ closeModal(); } });
-		return modal;
-	}
-	function closeModal(){
-		if(modal){ modal.classList.remove("is-open"); }
-	}
-	function initCards(){
-		document.querySelectorAll(".ovrp-card").forEach(function(card){
-			if(card.dataset.ovrpDetailReady === "1"){ return; }
-			card.dataset.ovrpDetailReady = "1";
-			card.addEventListener("click", function(){
-				var detail = card.querySelector(".ovrp-mobile-detail");
-				if(!detail){ return; }
-				var active = getModal();
-				active.querySelector(".ovrp-modal-content").innerHTML = detail.innerHTML;
-				active.classList.add("is-open");
-				active.querySelector(".ovrp-modal-close").focus();
-			});
-			card.addEventListener("keydown", function(event){
-				if(event.key === "Enter" || event.key === " "){
-					event.preventDefault();
-					card.click();
-				}
-			});
-		});
-	}
-	initCards();
-	document.addEventListener("DOMContentLoaded", initCards);
-	document.addEventListener("keydown", function(event){ if(event.key === "Escape"){ closeModal(); } });
-	function escapeHtml(value){
-		return (value || "").replace(/[&<>"\']/g, function(char){
-			return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","\'":"&#039;"}[char];
-		});
-	}
-})();
-</script>';
-	}
-
-	private static function plan(array $from, array $to, $after_timestamp, $limit, $min_transfer_seconds, $max_transfers, array $transfer_map) {
-		$itineraries = array();
-		$origin_nodes = self::terminal_nodes($from, $transfer_map);
-		$destination_nodes = self::terminal_nodes($to, $transfer_map);
-		$destination_keys = array();
-		foreach ($destination_nodes as $destination) {
-			$destination_keys[self::node_key($destination['node'])] = true;
-		}
-
-		$target0 = array();
-		foreach ($destination_nodes as $dest) {
-			$target0[self::node_key($dest['node'])] = $dest['node'];
-		}
-
-		$expanded_target0 = array();
-		foreach ($target0 as $node) {
-			foreach (self::transfer_nodes($node, $transfer_map) as $transfer) {
-				$expanded_target0[self::node_key($transfer['node'])] = $transfer['node'];
-			}
-		}
-
-		$target1 = $target0;
-		if ($max_transfers >= 1) {
-			$preds1 = self::get_direct_predecessors(array_values($expanded_target0), $transfer_map);
-			foreach ($preds1 as $node) {
-				$target1[self::node_key($node)] = $node;
-			}
-		}
-
-		$expanded_target1 = array();
-		foreach ($target1 as $node) {
-			foreach (self::transfer_nodes($node, $transfer_map) as $transfer) {
-				$expanded_target1[self::node_key($transfer['node'])] = $transfer['node'];
-			}
-		}
-
-		$target2 = $target1;
-		if ($max_transfers >= 2) {
-			$preds2 = self::get_direct_predecessors(array_values($expanded_target1), $transfer_map);
-			foreach ($preds2 as $node) {
-				$target2[self::node_key($node)] = $node;
-			}
-		}
-
-		$expanded_target2 = array();
-		foreach ($target2 as $node) {
-			foreach (self::transfer_nodes($node, $transfer_map) as $transfer) {
-				$expanded_target2[self::node_key($transfer['node'])] = $transfer['node'];
-			}
-		}
-
-		$origin_nodes_only = array_column($origin_nodes, 'node');
-		$expanded_target0_nodes = array_values($expanded_target0);
-		$expanded_target1_nodes = array_values($expanded_target1);
-		$expanded_target2_nodes = array_values($expanded_target2);
-
-		$L1 = self::find_legs_multi($origin_nodes_only, $expanded_target2_nodes, $after_timestamp, 120);
-		if (empty($L1)) {
-			return array();
-		}
-
-		foreach ($L1 as $l1) {
-			if (isset($destination_keys[self::node_key($l1['to_node'])])) {
-				$itineraries[] = array('legs' => array($l1));
-			}
-		}
-
-		$L2 = array();
-		if ($max_transfers >= 1) {
-			$l1_dest_map = array();
-			foreach ($L1 as $l1) {
-				foreach (self::transfer_nodes($l1['to_node'], $transfer_map) as $transfer) {
-					$l1_dest_map[self::node_key($transfer['node'])] = $transfer['node'];
-				}
-			}
-
-			if (!empty($l1_dest_map)) {
-				$earliest_l1_arrival = min(array_column($L1, 'arrival_timestamp'));
-				$l2_after = $earliest_l1_arrival + 60;
-				$L2 = self::find_legs_multi(array_values($l1_dest_map), $expanded_target1_nodes, $l2_after, 240);
-			}
-		}
-
-		if (!empty($L2)) {
-			foreach ($L1 as $l1) {
-				foreach ($L2 as $l2) {
-					if ($l1['mode'] === $l2['mode'] && $l1['journey_ref'] === $l2['journey_ref']) {
-						continue;
-					}
-					$transfer_found = false;
-					$transfer_sec = 0;
-					foreach (self::transfer_nodes($l1['to_node'], $transfer_map) as $transfer) {
-						if (self::node_key($transfer['node']) === self::node_key($l2['from_node'])) {
-							$transfer_found = true;
-							$transfer_sec = (int) $transfer['seconds'];
-							break;
-						}
-					}
-					if (!$transfer_found) {
-						continue;
-					}
-					$is_same_node = (self::node_key($l1['to_node']) === self::node_key($l2['from_node']));
-					$required_transfer_time = $is_same_node ? 60 : $min_transfer_seconds;
-					$min_dep = $l1['arrival_timestamp'] + max($required_transfer_time, $transfer_sec);
-					if ($l2['departure_timestamp'] < $min_dep) {
-						continue;
-					}
-
-					if (isset($destination_keys[self::node_key($l2['to_node'])])) {
-						$itineraries[] = array('legs' => array($l1, $l2));
-					}
-				}
-			}
-		}
-
-		$L3 = array();
-		if ($max_transfers >= 2 && !empty($L2)) {
-			$l2_dest_map = array();
-			foreach ($L2 as $l2) {
-				foreach (self::transfer_nodes($l2['to_node'], $transfer_map) as $transfer) {
-					$l2_dest_map[self::node_key($transfer['node'])] = $transfer['node'];
-				}
-			}
-
-			if (!empty($l2_dest_map)) {
-				$earliest_l2_arrival = min(array_column($L2, 'arrival_timestamp'));
-				$l3_after = $earliest_l2_arrival + 60;
-				$L3 = self::find_legs_multi(array_values($l2_dest_map), $expanded_target0_nodes, $l3_after, 120);
-			}
-		}
-
-		if (!empty($L3)) {
-			foreach ($L1 as $l1) {
-				foreach ($L2 as $l2) {
-					if ($l1['mode'] === $l2['mode'] && $l1['journey_ref'] === $l2['journey_ref']) {
-						continue;
-					}
-					$transfer1_found = false;
-					$transfer1_sec = 0;
-					foreach (self::transfer_nodes($l1['to_node'], $transfer_map) as $transfer) {
-						if (self::node_key($transfer['node']) === self::node_key($l2['from_node'])) {
-							$transfer1_found = true;
-							$transfer1_sec = (int) $transfer['seconds'];
-							break;
-						}
-					}
-					if (!$transfer1_found) {
-						continue;
-					}
-					$is_same_node1 = (self::node_key($l1['to_node']) === self::node_key($l2['from_node']));
-					$required_transfer_time1 = $is_same_node1 ? 60 : $min_transfer_seconds;
-					$min_dep1 = $l1['arrival_timestamp'] + max($required_transfer_time1, $transfer1_sec);
-					if ($l2['departure_timestamp'] < $min_dep1) {
-						continue;
-					}
-
-					foreach ($L3 as $l3) {
-						if ($l2['mode'] === $l3['mode'] && $l2['journey_ref'] === $l3['journey_ref']) {
-							continue;
-						}
-						if ($l1['mode'] === $l3['mode'] && $l1['journey_ref'] === $l3['journey_ref']) {
-							continue;
-						}
-						$transfer2_found = false;
-						$transfer2_sec = 0;
-						foreach (self::transfer_nodes($l2['to_node'], $transfer_map) as $transfer) {
-							if (self::node_key($transfer['node']) === self::node_key($l3['from_node'])) {
-								$transfer2_found = true;
-								$transfer2_sec = (int) $transfer['seconds'];
-								break;
-							}
-						}
-						if (!$transfer2_found) {
-							continue;
-						}
-						$is_same_node2 = (self::node_key($l2['to_node']) === self::node_key($l3['from_node']));
-						$required_transfer_time2 = $is_same_node2 ? 60 : $min_transfer_seconds;
-						$min_dep2 = $l2['arrival_timestamp'] + max($required_transfer_time2, $transfer2_sec);
-						if ($l3['departure_timestamp'] < $min_dep2) {
-							continue;
-						}
-
-						if (isset($destination_keys[self::node_key($l3['to_node'])])) {
-							$itineraries[] = array('legs' => array($l1, $l2, $l3));
-						}
-					}
-				}
-			}
-		}
-
-		$itineraries = self::dedupe_itineraries($itineraries);
-		$itineraries = self::collapse_equivalent_itineraries($itineraries);
-		$itineraries = self::filter_loop_itineraries($itineraries, $transfer_map);
-		$itineraries = self::filter_dominated_itineraries($itineraries);
-		usort(
-			$itineraries,
-			function ($a, $b) {
-				$a_last = end($a['legs']);
-				$b_last = end($b['legs']);
-				$a_score = $a_last['arrival_timestamp'] + ((count($a['legs']) - 1) * 600);
-				$b_score = $b_last['arrival_timestamp'] + ((count($b['legs']) - 1) * 600);
-				if ($a_score === $b_score) {
-					return $a['legs'][0]['departure_timestamp'] <=> $b['legs'][0]['departure_timestamp'];
-				}
-				return $a_score <=> $b_score;
-			}
+		return array(
+			'itineraries' => $itineraries,
+			'cache_key' => $cache_key,
+			'cached' => false,
+			'engine' => 'local_php',
 		);
-
-		return array_slice($itineraries, 0, $limit);
 	}
 
-	private static function get_bus_leg_stop_codes(array $leg) {
-		global $wpdb;
-		static $cache = array();
-		$key = $leg['service_journey_pattern_ref'] . '|' . $leg['time_demand_type_ref'] . '|' . $leg['from_order'] . '|' . $leg['to_order'];
-		if (isset($cache[$key])) {
-			return $cache[$key];
-		}
-		$res = $wpdb->get_col(
-			$wpdb->prepare(
-				'
-				SELECT DISTINCT q.stopplace_code
-				FROM ' . self::table('ovhi', 'stop_offsets') . ' so
-				LEFT JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.scheduled_stop_point_ref = so.scheduled_stop_point_ref
-				LEFT JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ass.quay_code
-				WHERE so.service_journey_pattern_ref = %s
-					AND so.time_demand_type_ref = %s
-					AND so.stop_order >= %d
-					AND so.stop_order <= %d
-				ORDER BY so.stop_order ASC
-				',
-				$leg['service_journey_pattern_ref'],
-				$leg['time_demand_type_ref'],
-				(int) $leg['from_order'],
-				(int) $leg['to_order']
-			)
-		);
-		$filtered = array();
-		if ($res) {
-			foreach ($res as $code) {
-				if ($code !== null && $code !== '') {
-					$filtered[] = (string) $code;
-				}
-			}
-		}
-		$cache[$key] = $filtered;
-		return $filtered;
-	}
-
-	private static function get_train_leg_stop_codes(array $leg) {
-		global $wpdb;
-		static $cache = array();
-		$key = $leg['journey_ref'] . '|' . $leg['from_order'] . '|' . $leg['to_order'];
-		if (isset($cache[$key])) {
-			return $cache[$key];
-		}
-		$res = $wpdb->get_col(
-			$wpdb->prepare(
-				'
-				SELECT js.station_code
-				FROM ' . self::table('ovtd', 'journey_stops') . ' js
-				WHERE js.journey_ref = %s
-					AND js.stop_order >= %d
-					AND js.stop_order <= %d
-				ORDER BY js.stop_order ASC
-				',
-				$leg['journey_ref'],
-				(int) $leg['from_order'],
-				(int) $leg['to_order']
-			)
-		);
-		$filtered = array();
-		if ($res) {
-			foreach ($res as $code) {
-				if ($code !== null && $code !== '') {
-					$filtered[] = (string) $code;
-				}
-			}
-		}
-		$cache[$key] = $filtered;
-		return $filtered;
-	}
-
-	private static function get_bus_leg_prior_stop_codes(array $leg) {
-		global $wpdb;
-		static $cache = array();
-		$key = $leg['service_journey_pattern_ref'] . '|' . $leg['time_demand_type_ref'] . '|' . $leg['from_order'];
-		if (isset($cache[$key])) {
-			return $cache[$key];
-		}
-		$res = $wpdb->get_col(
-			$wpdb->prepare(
-				'
-				SELECT DISTINCT q.stopplace_code
-				FROM ' . self::table('ovhi', 'stop_offsets') . ' so
-				LEFT JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.scheduled_stop_point_ref = so.scheduled_stop_point_ref
-				LEFT JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ass.quay_code
-				WHERE so.service_journey_pattern_ref = %s
-					AND so.time_demand_type_ref = %s
-					AND so.stop_order < %d
-				ORDER BY so.stop_order ASC
-				',
-				$leg['service_journey_pattern_ref'],
-				$leg['time_demand_type_ref'],
-				(int) $leg['from_order']
-			)
-		);
-		$filtered = array();
-		if ($res) {
-			foreach ($res as $code) {
-				if ($code !== null && $code !== '') {
-					$filtered[] = (string) $code;
-				}
-			}
-		}
-		$cache[$key] = $filtered;
-		return $filtered;
-	}
-
-	private static function get_train_leg_prior_stop_codes(array $leg) {
-		global $wpdb;
-		static $cache = array();
-		$key = $leg['journey_ref'] . '|' . $leg['from_order'];
-		if (isset($cache[$key])) {
-			return $cache[$key];
-		}
-		$res = $wpdb->get_col(
-			$wpdb->prepare(
-				'
-				SELECT js.station_code
-				FROM ' . self::table('ovtd', 'journey_stops') . ' js
-				WHERE js.journey_ref = %s
-					AND js.stop_order < %d
-				ORDER BY js.stop_order ASC
-				',
-				$leg['journey_ref'],
-				(int) $leg['from_order']
-			)
-		);
-		$filtered = array();
-		if ($res) {
-			foreach ($res as $code) {
-				if ($code !== null && $code !== '') {
-					$filtered[] = (string) $code;
-				}
-			}
-		}
-		$cache[$key] = $filtered;
-		return $filtered;
-	}
-
-	private static function has_loop_or_backtrack(array $itinerary, array $transfer_map) {
-		$visited = array();
-		foreach ($itinerary['legs'] as $leg_index => $leg) {
-			if ($leg['mode'] === 'bus') {
-				$codes = self::get_bus_leg_stop_codes($leg);
-				$stops = array_map(function($c) { return 'bus:' . $c; }, $codes);
-
-				$prior_codes = self::get_bus_leg_prior_stop_codes($leg);
-				$prior_stops = array_map(function($c) { return 'bus:' . $c; }, $prior_codes);
-			} else {
-				$codes = self::get_train_leg_stop_codes($leg);
-				$stops = array_map(function($c) { return 'train:' . strtolower($c); }, $codes);
-
-				$prior_codes = self::get_train_leg_prior_stop_codes($leg);
-				$prior_stops = array_map(function($c) { return 'train:' . strtolower($c); }, $prior_codes);
-			}
-
-			if (!empty($prior_stops)) {
-				for ($j = $leg_index; $j < count($itinerary['legs']); $j++) {
-					$subseq_dest = self::node_key($itinerary['legs'][$j]['to_node']);
-					if (in_array($subseq_dest, $prior_stops, true)) {
-						return true;
-					}
-					if (isset($transfer_map[$subseq_dest])) {
-						foreach ($transfer_map[$subseq_dest] as $t) {
-							if (in_array(self::node_key($t['node']), $prior_stops, true)) {
-								return true;
-							}
-						}
-					}
-				}
-			}
-
-			if (empty($stops)) {
-				continue;
-			}
-
-			foreach ($stops as $stop_index => $stop) {
-				if ($leg_index > 0 && $stop_index === 0) {
-					$prev_leg = $itinerary['legs'][$leg_index - 1];
-					if ($prev_leg['mode'] === 'bus') {
-						$prev_stops = self::get_bus_leg_stop_codes($prev_leg);
-						$prev_last_stop = 'bus:' . end($prev_stops);
-					} else {
-						$prev_stops = self::get_train_leg_stop_codes($prev_leg);
-						$prev_last_stop = 'train:' . strtolower(end($prev_stops));
-					}
-
-					if ($stop === $prev_last_stop) {
-						continue;
-					}
-
-					$is_transfer = false;
-					if (isset($transfer_map[$prev_last_stop])) {
-						foreach ($transfer_map[$prev_last_stop] as $t) {
-							if (self::node_key($t['node']) === $stop) {
-								$is_transfer = true;
-								break;
-							}
-						}
-					}
-					if ($is_transfer) {
-						continue;
-					}
-				}
-
-				if (isset($visited[$stop])) {
-					return true;
-				}
-				if (isset($transfer_map[$stop])) {
-					foreach ($transfer_map[$stop] as $t) {
-						$t_key = self::node_key($t['node']);
-						if (isset($visited[$t_key])) {
-							return true;
-						}
-					}
-				}
-
-				$visited[$stop] = true;
-			}
-		}
-		return false;
-	}
-
-	private static function filter_loop_itineraries(array $itineraries, array $transfer_map) {
-		$result = array();
-		foreach ($itineraries as $itinerary) {
-			if (!self::has_loop_or_backtrack($itinerary, $transfer_map)) {
-				$result[] = $itinerary;
-			}
-		}
-		return $result;
-	}
-
-	private static function lookup_stop_refs_and_names(array $stopplace_codes) {
-		global $wpdb;
-		if (empty($stopplace_codes)) {
-			return array('refs' => array(), 'names' => array(), 'stopplace_map' => array());
-		}
-		$placeholders = implode(',', array_fill(0, count($stopplace_codes), '%s'));
-		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				'
-				SELECT ass.scheduled_stop_point_ref, q.stopplace_code, sp.stopplace_name
-				FROM ' . self::table('ovhi', 'assignments') . ' ass
-				INNER JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ass.quay_code
-				INNER JOIN ' . self::table('ovhi', 'stopplaces') . ' sp ON sp.stopplace_code = q.stopplace_code
-				WHERE q.stopplace_code IN (' . $placeholders . ')
-				',
-				$stopplace_codes
-			),
-			ARRAY_A
-		);
-		$refs = array();
-		$names = array();
-		$stopplace_map = array();
-		if ($rows) {
-			foreach ($rows as $row) {
-				$refs[] = $row['scheduled_stop_point_ref'];
-				$names[$row['scheduled_stop_point_ref']] = $row['stopplace_name'];
-				$stopplace_map[$row['scheduled_stop_point_ref']] = $row['stopplace_code'];
-			}
-		}
-		return array('refs' => array_values(array_unique($refs)), 'names' => $names, 'stopplace_map' => $stopplace_map);
-	}
-
-	private static function lookup_stop_refs(array $stopplace_codes) {
-		global $wpdb;
-		if (empty($stopplace_codes)) {
-			return array();
-		}
-		$placeholders = implode(',', array_fill(0, count($stopplace_codes), '%s'));
-		$refs = $wpdb->get_col(
-			$wpdb->prepare(
-				'
-				SELECT DISTINCT ass.scheduled_stop_point_ref
-				FROM ' . self::table('ovhi', 'assignments') . ' ass
-				INNER JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ass.quay_code
-				WHERE q.stopplace_code IN (' . $placeholders . ')
-				',
-				$stopplace_codes
-			)
-		);
-		return $refs ? array_values(array_unique($refs)) : array();
-	}
-
-	private static function get_direct_predecessors(array $target_nodes, array $transfer_map) {
-		global $wpdb;
-
-		$expanded_targets = array();
-		foreach ($target_nodes as $node) {
-			foreach (self::transfer_nodes($node, $transfer_map) as $transfer) {
-				$expanded_targets[self::node_key($transfer['node'])] = $transfer['node'];
-			}
-		}
-
-		$bus_refs = array();
-		$train_refs = array();
-		foreach ($expanded_targets as $node) {
-			if ($node['mode'] === 'bus') {
-				$bus_refs[] = $node['ref'];
-			} elseif ($node['mode'] === 'train') {
-				$train_refs[] = $node['ref'];
-			}
-		}
-
-		$predecessors = array();
-
-		if (!empty($bus_refs) && self::table_exists('ovhi', 'stop_offsets')) {
-			$dest_stop_refs = self::lookup_stop_refs($bus_refs);
-			if (!empty($dest_stop_refs)) {
-				$placeholders = implode(',', array_fill(0, count($dest_stop_refs), '%s'));
-				$sql = '
-					SELECT DISTINCT qf.stopplace_code
-					FROM ' . self::table('ovhi', 'stop_offsets') . ' fd
-					INNER JOIN ' . self::table('ovhi', 'stop_offsets') . ' fo
-						ON fo.service_journey_pattern_ref = fd.service_journey_pattern_ref
-						AND fo.time_demand_type_ref = fd.time_demand_type_ref
-						AND fo.stop_order < fd.stop_order
-					INNER JOIN ' . self::table('ovhi', 'assignments') . ' af ON af.scheduled_stop_point_ref = fo.scheduled_stop_point_ref
-					INNER JOIN ' . self::table('ovhi', 'quays') . ' qf ON qf.quay_code = af.quay_code
-					WHERE fd.scheduled_stop_point_ref IN (' . $placeholders . ')
-						AND fd.for_alighting = 1
-						AND fo.for_boarding = 1
-				';
-				$rows = $wpdb->get_col($wpdb->prepare($sql, $dest_stop_refs));
-				if ($rows) {
-					foreach ($rows as $ref) {
-						$node = array('mode' => 'bus', 'ref' => (string) $ref);
-						$predecessors[self::node_key($node)] = $node;
-					}
-				}
-			}
-		}
-
-		if (!empty($train_refs) && self::table_exists('ovtd', 'journey_stops')) {
-			$placeholders = implode(',', array_fill(0, count($train_refs), '%s'));
-			$sql = '
-				SELECT DISTINCT so.station_code
-				FROM ' . self::table('ovtd', 'journey_stops') . ' sd
-				INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' so ON so.journey_ref = sd.journey_ref AND so.stop_order < sd.stop_order
-				WHERE sd.station_code IN (' . $placeholders . ')
-			';
-			$rows = $wpdb->get_col($wpdb->prepare($sql, $train_refs));
-			if ($rows) {
-				foreach ($rows as $ref) {
-					$node = array('mode' => 'train', 'ref' => strtolower((string) $ref));
-					$predecessors[self::node_key($node)] = $node;
-				}
-			}
-		}
-
-		return array_values($predecessors);
-	}
-
-	private static function find_bus_legs_multi(array $from_nodes, array $to_nodes, $after_timestamp, $limit) {
-		global $wpdb;
+	private static function apply_realtime_to_vps_itineraries(array $itineraries, $limit, $min_transfer_seconds, array $transfer_map) {
 		$legs = array();
+		foreach ($itineraries as $itinerary) {
+			if (!empty($itinerary['legs']) && is_array($itinerary['legs'])) {
+				$legs = array_merge($legs, $itinerary['legs']);
+			}
+		}
+		if (empty($legs)) {
+			return array();
+		}
+
+		$legs = self::attach_realtime_to_legs($legs);
+		$legs_by_signature = array();
+		foreach ($legs as $leg) {
+			$legs_by_signature[self::itinerary_signature(array($leg))] = $leg;
+		}
+
+		$valid_itineraries = array();
+		foreach ($itineraries as $itinerary) {
+			if (empty($itinerary['legs']) || !is_array($itinerary['legs'])) {
+				continue;
+			}
+			$updated_legs = array();
+			$is_valid = true;
+			foreach ($itinerary['legs'] as $leg) {
+				$signature = self::itinerary_signature(array($leg));
+				$updated_leg = isset($legs_by_signature[$signature]) ? $legs_by_signature[$signature] : $leg;
+				if (!empty($updated_leg['realtime_is_cancelled'])) {
+					$is_valid = false;
+					break;
+				}
+				if (!empty($updated_legs)) {
+					$previous_leg = end($updated_legs);
+					$required_transfer = (int) $min_transfer_seconds;
+					$from_key = self::node_key($previous_leg['to_node']);
+					$to_key = self::node_key($updated_leg['from_node']);
+					if ($from_key !== $to_key && !empty($transfer_map[$from_key])) {
+						foreach ($transfer_map[$from_key] as $transfer) {
+							if (self::node_key($transfer['node']) === $to_key) {
+								$required_transfer += (int) $transfer['seconds'];
+								break;
+							}
+						}
+					}
+					if (self::leg_departure_timestamp($updated_leg) < self::leg_arrival_timestamp($previous_leg) + $required_transfer) {
+						$is_valid = false;
+						break;
+					}
+				}
+				$updated_legs[] = $updated_leg;
+			}
+			if ($is_valid) {
+				$itinerary['legs'] = $updated_legs;
+				$valid_itineraries[] = $itinerary;
+			}
+		}
+
+		return self::rank_and_limit_itineraries($valid_itineraries, $limit);
+	}
+
+	private static function route_cache_key(array $from, array $to, $after_timestamp, $limit, $min_transfer_seconds, $max_transfers, array $transfer_map) {
+		$parts = array(
+			self::VERSION,
+			self::ROUTING_VERSION,
+			self::timetable_revision(),
+			self::node_key($from),
+			self::node_key($to),
+			(string) (int) $after_timestamp,
+			(string) (int) $limit,
+			(string) (int) $min_transfer_seconds,
+			(string) (int) $max_transfers,
+		);
+		return 'ovrp_route_' . md5(implode('|', $parts));
+	}
+
+	private static function timetable_revision() {
+		$bus_info = get_option('ovhi_import_info', array());
+		$train_info = get_option('ovtd_import_info', array());
+		$bus_imported = is_array($bus_info) && isset($bus_info['imported_at']) ? (string) $bus_info['imported_at'] : '';
+		$train_imported = is_array($train_info) && isset($train_info['imported_at']) ? (string) $train_info['imported_at'] : '';
+		$realtime_updated = (string) get_option('ovhi_live_delay_last_sync', 0);
+		return $bus_imported . '|' . $train_imported . '|' . $realtime_updated;
+	}
+
+	/* =========================================================================
+	   FAST ROUTER: TARGETED INTERSECTION & HUB-BASED ROUTING
+	   ========================================================================= */
+
+	private static function plan_fast(array $from, array $to, $after_timestamp, $limit, $min_transfer_seconds, $max_transfers, array $transfer_map) {
+		$from_terminals = self::terminal_nodes($from, $transfer_map);
+		$to_terminals = self::terminal_nodes($to, $transfer_map);
+
+		if (empty($from_terminals) || empty($to_terminals)) {
+			return array();
+		}
+
+		$origin_cluster_keys = array();
+		foreach ($from_terminals as $t) {
+			$origin_cluster_keys[self::node_key($t['node'])] = true;
+		}
+		$dest_cluster_keys = array();
+		foreach ($to_terminals as $t) {
+			$dest_cluster_keys[self::node_key($t['node'])] = true;
+		}
+
+		$candidates = array();
+
+		// 1. Directe verbindingen (0 overstappen)
+		foreach ($from_terminals as $orig) {
+			$orig_node = $orig['node'];
+			$orig_walk = (int) $orig['seconds'];
+
+			foreach ($to_terminals as $dest) {
+				$dest_node = $dest['node'];
+				$dest_walk = (int) $dest['seconds'];
+
+				if ($orig_node['mode'] === 'bus' && $dest_node['mode'] === 'bus') {
+					$legs = self::find_direct_bus_legs($orig_node['ref'], $dest_node['ref'], $after_timestamp + $orig_walk, $limit * 3);
+					foreach ($legs as $leg) {
+						$candidates[] = array('legs' => array($leg));
+					}
+				} elseif ($orig_node['mode'] === 'train' && $dest_node['mode'] === 'train') {
+					$legs = self::find_direct_train_legs($orig_node['ref'], $dest_node['ref'], $after_timestamp + $orig_walk, $limit * 3);
+					foreach ($legs as $leg) {
+						$candidates[] = array('legs' => array($leg));
+					}
+				}
+			}
+		}
+
+		// 2. 1-Overstap verbindingen (1 overstap)
+		if ($max_transfers >= 1) {
+			// A. Bus -> Bus overstappen
+			foreach ($from_terminals as $orig) {
+				if ($orig['node']['mode'] !== 'bus') continue;
+				$orig_walk = (int) $orig['seconds'];
+
+				foreach ($to_terminals as $dest) {
+					if ($dest['node']['mode'] !== 'bus') continue;
+
+					$bus_transfers = self::find_bus_bus_transfers(
+						$orig['node']['ref'],
+						$dest['node']['ref'],
+						$after_timestamp + $orig_walk,
+						$min_transfer_seconds,
+						$limit * 2,
+						$transfer_map,
+						$origin_cluster_keys,
+						$dest_cluster_keys
+					);
+					foreach ($bus_transfers as $itinerary) {
+						$candidates[] = $itinerary;
+					}
+				}
+			}
+
+			// B. Bus -> Trein overstappen
+			foreach ($from_terminals as $orig) {
+				if ($orig['node']['mode'] !== 'bus') continue;
+				$orig_walk = (int) $orig['seconds'];
+
+				foreach ($to_terminals as $dest) {
+					if ($dest['node']['mode'] !== 'train') continue;
+
+					$bt_itins = self::find_bus_train_transfers(
+						$orig['node']['ref'],
+						$dest['node']['ref'],
+						$after_timestamp + $orig_walk,
+						$min_transfer_seconds,
+						$limit * 2,
+						$transfer_map,
+						$origin_cluster_keys,
+						$dest_cluster_keys
+					);
+					foreach ($bt_itins as $itinerary) {
+						$candidates[] = $itinerary;
+					}
+				}
+			}
+
+			// C. Trein -> Bus overstappen
+			foreach ($from_terminals as $orig) {
+				if ($orig['node']['mode'] !== 'train') continue;
+				$orig_walk = (int) $orig['seconds'];
+
+				foreach ($to_terminals as $dest) {
+					if ($dest['node']['mode'] !== 'bus') continue;
+
+					$tb_itins = self::find_train_bus_transfers(
+						$orig['node']['ref'],
+						$dest['node']['ref'],
+						$after_timestamp + $orig_walk,
+						$min_transfer_seconds,
+						$limit * 2,
+						$transfer_map,
+						$origin_cluster_keys,
+						$dest_cluster_keys
+					);
+					foreach ($tb_itins as $itinerary) {
+						$candidates[] = $itinerary;
+					}
+				}
+			}
+
+			// D. Trein -> Trein overstappen
+			foreach ($from_terminals as $orig) {
+				if ($orig['node']['mode'] !== 'train') continue;
+				$orig_walk = (int) $orig['seconds'];
+
+				foreach ($to_terminals as $dest) {
+					if ($dest['node']['mode'] !== 'train') continue;
+
+					$tt_itins = self::find_train_train_transfers(
+						$orig['node']['ref'],
+						$dest['node']['ref'],
+						$after_timestamp + $orig_walk,
+						$min_transfer_seconds,
+						$limit * 2,
+						$origin_cluster_keys,
+						$dest_cluster_keys
+					);
+					foreach ($tt_itins as $itinerary) {
+						$candidates[] = $itinerary;
+					}
+				}
+			}
+		}
+
+		// 3. 2-Overstap verbindingen (indien nodig en toegestaan)
+		if ($max_transfers >= 2) {
+			$multi_itins = self::find_multi_modal_two_transfers(
+				$from_terminals,
+				$to_terminals,
+				$after_timestamp,
+				$min_transfer_seconds,
+				min(24, max(12, (int) $limit * 4)),
+				$transfer_map,
+				$origin_cluster_keys,
+				$dest_cluster_keys
+			);
+			foreach ($multi_itins as $itin) {
+				$candidates[] = $itin;
+			}
+		}
+
+		if (empty($candidates)) {
+			return array();
+		}
+
+		// 4. Filtering & Anti-backtracking validatie
+		$valid_itineraries = array();
+		foreach ($candidates as $itinerary) {
+			if (self::validate_logical_itinerary($itinerary, $origin_cluster_keys, $dest_cluster_keys, $transfer_map)) {
+				$valid_itineraries[] = $itinerary;
+			}
+		}
+
+		return self::rank_and_limit_itineraries($valid_itineraries, $limit);
+	}
+
+	private static function find_direct_bus_legs($from_stopplace, $to_stopplace, $after_timestamp, $limit = 20) {
+		global $wpdb;
+		$from_info = self::lookup_stop_refs_and_names(array($from_stopplace));
+		$to_info = self::lookup_stop_refs_and_names(array($to_stopplace));
+
+		if (empty($from_info['refs']) || empty($to_info['refs'])) {
+			return array();
+		}
+
+		$from_ph = implode(',', array_fill(0, count($from_info['refs']), '%s'));
+		$to_ph = implode(',', array_fill(0, count($to_info['refs']), '%s'));
+
+		$patterns_sql = '
+			SELECT DISTINCT fo.service_journey_pattern_ref, fo.time_demand_type_ref,
+				fo.offset_seconds AS from_offset, fo.stop_order AS from_order,
+				fd.offset_seconds AS to_offset, fd.stop_order AS to_order,
+				fo.line_ref, fo.direction_type,
+				fo.scheduled_stop_point_ref AS from_stop_ref,
+				fd.scheduled_stop_point_ref AS to_stop_ref,
+				l.public_code, l.line_name, l.colour, l.text_colour, l.transport_mode,
+				slp.destination_display
+			FROM ' . self::table('ovhi', 'stop_offsets') . ' fo
+			INNER JOIN ' . self::table('ovhi', 'stop_offsets') . ' fd
+				ON fd.service_journey_pattern_ref = fo.service_journey_pattern_ref
+				AND fd.time_demand_type_ref = fo.time_demand_type_ref
+				AND fd.stop_order > fo.stop_order
+				AND fd.for_alighting = 1
+			INNER JOIN ' . self::table('ovhi', 'assignments') . ' af ON af.scheduled_stop_point_ref = fo.scheduled_stop_point_ref
+			LEFT JOIN ' . self::table('ovhi', 'lines') . ' l ON l.line_ref = fo.line_ref
+			LEFT JOIN ' . self::table('ovhi', 'stop_line_patterns') . ' slp
+				ON slp.quay_code = af.quay_code
+				AND slp.line_ref = fo.line_ref
+				AND slp.direction_type = fo.direction_type
+				AND slp.service_journey_pattern_ref = fo.service_journey_pattern_ref
+			WHERE fo.scheduled_stop_point_ref IN (' . $from_ph . ')
+				AND fo.for_boarding = 1
+				AND fd.scheduled_stop_point_ref IN (' . $to_ph . ')
+		';
+		$params = array_merge($from_info['refs'], $to_info['refs']);
+		$pattern_rows = $wpdb->get_results($wpdb->prepare($patterns_sql, $params), ARRAY_A);
+
+		if (empty($pattern_rows)) {
+			return array();
+		}
+
+		$patterns_by_key = array();
+		$pattern_keys = array();
+		foreach ($pattern_rows as $p) {
+			$k = $p['service_journey_pattern_ref'] . '|' . $p['time_demand_type_ref'];
+			$patterns_by_key[$k] = $p;
+			$pattern_keys[] = $p['service_journey_pattern_ref'];
+		}
+		$unique_patterns = array_values(array_unique($pattern_keys));
+
+		$max_offset = 3600;
+		foreach ($patterns_by_key as $p) {
+			$fo = (int) $p['from_offset'];
+			if ($fo > $max_offset) {
+				$max_offset = $fo;
+			}
+		}
+
 		$service_dates = self::candidate_service_dates($after_timestamp);
-
-		$from_refs = array();
-		foreach ($from_nodes as $node) {
-			if ($node['mode'] === 'bus') {
-				$from_refs[] = $node['ref'];
-			}
-		}
-		$to_refs = array();
-		foreach ($to_nodes as $node) {
-			if ($node['mode'] === 'bus') {
-				$to_refs[] = $node['ref'];
-			}
-		}
-
-		if (empty($from_refs) || empty($to_refs)) {
-			return array();
-		}
-
-		$from_stop_info = self::lookup_stop_refs_and_names($from_refs);
-		$to_stop_info = self::lookup_stop_refs_and_names($to_refs);
-
-		if (empty($from_stop_info['refs']) || empty($to_stop_info['refs'])) {
-			return array();
-		}
-
-		$from_placeholders = implode(',', array_fill(0, count($from_stop_info['refs']), '%s'));
-		$to_placeholders = implode(',', array_fill(0, count($to_stop_info['refs']), '%s'));
+		$legs = array();
 
 		foreach ($service_dates as $service_date) {
-			$min_seconds = max(0, self::seconds_from_service_midnight($service_date, $after_timestamp) - 600);
-			
-			$params = array_merge(
-				$from_stop_info['refs'],
-				array($service_date, $service_date, $min_seconds),
-				$to_stop_info['refs'],
-				array(self::leg_sql_limit($limit))
+			$min_seconds = max(
+				0,
+				self::seconds_from_service_midnight($service_date, $after_timestamp)
+					- self::REALTIME_DEPARTURE_LOOKBACK_SECONDS
 			);
+			$p_ph = implode(',', array_fill(0, count($unique_patterns), '%s'));
 
-			$sql = '
-				SELECT DISTINCT j.journey_ref, j.departure_seconds, a.from_date, a.to_date, a.valid_day_bits,
-					l.public_code, l.line_name, l.colour, l.text_colour,
-					slp.destination_display,
-					fo.service_journey_pattern_ref, fo.time_demand_type_ref,
-					fo.offset_seconds AS from_offset, fo.stop_order AS from_order,
-					fd.offset_seconds AS to_offset, fd.stop_order AS to_order,
-					fo.scheduled_stop_point_ref AS from_stop_ref,
-					fd.scheduled_stop_point_ref AS to_stop_ref,
-					fo.line_ref, fo.direction_type
-				FROM ' . self::table('ovhi', 'stop_offsets') . ' fo
-				INNER JOIN ' . self::table('ovhi', 'assignments') . ' af ON af.scheduled_stop_point_ref = fo.scheduled_stop_point_ref
-				INNER JOIN ' . self::table('ovhi', 'stop_offsets') . ' fd
-					ON fd.service_journey_pattern_ref = fo.service_journey_pattern_ref
-					AND fd.time_demand_type_ref = fo.time_demand_type_ref
-					AND fd.stop_order > fo.stop_order
-				INNER JOIN ' . self::table('ovhi', 'journeys') . ' j
-					ON j.service_journey_pattern_ref = fo.service_journey_pattern_ref
-					AND j.time_demand_type_ref = fo.time_demand_type_ref
+			$journeys_sql = '
+				SELECT j.journey_ref, j.departure_seconds, j.service_journey_pattern_ref, j.time_demand_type_ref,
+					a.from_date, a.to_date, a.valid_day_bits
+				FROM ' . self::table('ovhi', 'journeys') . ' j
 				INNER JOIN ' . self::table('ovhi', 'availability') . ' a ON a.availability_ref = j.availability_ref
-				LEFT JOIN ' . self::table('ovhi', 'lines') . ' l ON l.line_ref = fo.line_ref
-				LEFT JOIN ' . self::table('ovhi', 'stop_line_patterns') . ' slp
-					ON slp.quay_code = af.quay_code
-					AND slp.line_ref = fo.line_ref
-					AND slp.direction_type = fo.direction_type
-					AND slp.service_journey_pattern_ref = fo.service_journey_pattern_ref
-				WHERE fo.scheduled_stop_point_ref IN (' . $from_placeholders . ')
-					AND fo.for_boarding = 1
-					AND fd.for_alighting = 1
+				WHERE j.service_journey_pattern_ref IN (' . $p_ph . ')
 					AND a.from_date <= %s
 					AND a.to_date >= %s
-					AND (j.departure_seconds + fo.offset_seconds) >= %d
-					AND fd.scheduled_stop_point_ref IN (' . $to_placeholders . ')
-				ORDER BY (j.departure_seconds + fo.offset_seconds) ASC, (j.departure_seconds + fd.offset_seconds) ASC
+					AND j.departure_seconds >= %d
+				ORDER BY j.departure_seconds ASC
 				LIMIT %d
 			';
+			$j_params = array_merge($unique_patterns, array($service_date, $service_date, max(0, $min_seconds - $max_offset - 300), $limit * 4));
+			$journeys = $wpdb->get_results($wpdb->prepare($journeys_sql, $j_params), ARRAY_A);
 
-			$rows = $wpdb->get_results($wpdb->prepare($sql, $params), ARRAY_A);
-			if ($rows) {
-				foreach ($rows as $row) {
-					if (!self::availability_matches_date($row, $service_date)) {
-						continue;
-					}
-					$departure_timestamp = self::timestamp_from_service_seconds($service_date, (int) $row['departure_seconds'] + (int) $row['from_offset']);
-					$arrival_timestamp = self::timestamp_from_service_seconds($service_date, (int) $row['departure_seconds'] + (int) $row['to_offset']);
-					if ($departure_timestamp < $after_timestamp || $arrival_timestamp <= $departure_timestamp) {
-						continue;
-					}
+			if (!$journeys) {
+				continue;
+			}
 
-					$from_ref = isset($from_stop_info['stopplace_map'][$row['from_stop_ref']]) ? $from_stop_info['stopplace_map'][$row['from_stop_ref']] : '';
-					$from_name = isset($from_stop_info['names'][$row['from_stop_ref']]) ? $from_stop_info['names'][$row['from_stop_ref']] : '';
-					$to_ref = isset($to_stop_info['stopplace_map'][$row['to_stop_ref']]) ? $to_stop_info['stopplace_map'][$row['to_stop_ref']] : '';
-					$to_name = isset($to_stop_info['names'][$row['to_stop_ref']]) ? $to_stop_info['names'][$row['to_stop_ref']] : '';
-
-					$row['to_name'] = $to_name;
-
-					$legs[] = array(
-						'mode' => 'bus',
-						'journey_ref' => (string) $row['journey_ref'],
-						'service_date' => $service_date,
-						'base_departure_seconds' => (int) $row['departure_seconds'],
-						'service_journey_pattern_ref' => (string) $row['service_journey_pattern_ref'],
-						'time_demand_type_ref' => (string) $row['time_demand_type_ref'],
-						'from_order' => (int) $row['from_order'],
-						'to_order' => (int) $row['to_order'],
-						'line' => trim((string) $row['public_code']) !== '' ? trim((string) $row['public_code']) : 'Bus',
-						'line_name' => self::bus_direction_label($row),
-						'colour' => self::sanitize_hex_colour(isset($row['colour']) ? (string) $row['colour'] : ''),
-						'text_colour' => self::sanitize_hex_colour(isset($row['text_colour']) ? (string) $row['text_colour'] : ''),
-						'from_node' => array('mode' => 'bus', 'ref' => $from_ref, 'label' => $from_name),
-						'to_node' => array('mode' => 'bus', 'ref' => $to_ref, 'label' => $to_name),
-						'departure_timestamp' => $departure_timestamp,
-						'arrival_timestamp' => $arrival_timestamp,
-						'line_ref' => (string) $row['line_ref'],
-						'direction_type' => (string) $row['direction_type'],
-						'from_date' => (string) $row['from_date'],
-					);
+			foreach ($journeys as $j) {
+				$k = $j['service_journey_pattern_ref'] . '|' . $j['time_demand_type_ref'];
+				if (!isset($patterns_by_key[$k])) {
+					continue;
 				}
+				$p = $patterns_by_key[$k];
+
+				if (!self::availability_matches_date($j, $service_date)) {
+					continue;
+				}
+
+				$dep_time = self::timestamp_from_service_seconds($service_date, (int) $j['departure_seconds'] + (int) $p['from_offset']);
+				$arr_time = self::timestamp_from_service_seconds($service_date, (int) $j['departure_seconds'] + (int) $p['to_offset']);
+
+				if ($arr_time <= $dep_time) {
+					continue;
+				}
+
+				$from_name = isset($from_info['names'][$p['from_stop_ref']]) ? $from_info['names'][$p['from_stop_ref']] : $from_stopplace;
+				$to_name = isset($to_info['names'][$p['to_stop_ref']]) ? $to_info['names'][$p['to_stop_ref']] : $to_stopplace;
+
+				$legs[] = array(
+					'mode' => 'bus',
+					'service_mode' => isset($p['transport_mode']) ? strtolower((string) $p['transport_mode']) : 'bus',
+					'journey_ref' => (string) $j['journey_ref'],
+					'service_date' => $service_date,
+					'base_departure_seconds' => (int) $j['departure_seconds'],
+					'service_journey_pattern_ref' => (string) $p['service_journey_pattern_ref'],
+					'time_demand_type_ref' => (string) $p['time_demand_type_ref'],
+					'from_order' => (int) $p['from_order'],
+					'to_order' => (int) $p['to_order'],
+					'line' => trim((string) $p['public_code']) !== '' ? trim((string) $p['public_code']) : 'Bus',
+					'line_name' => self::bus_direction_label($p),
+					'colour' => self::sanitize_hex_colour(isset($p['colour']) ? (string) $p['colour'] : ''),
+					'text_colour' => self::sanitize_hex_colour(isset($p['text_colour']) ? (string) $p['text_colour'] : ''),
+					'from_node' => array('mode' => 'bus', 'ref' => $from_stopplace, 'label' => $from_name),
+					'to_node' => array('mode' => 'bus', 'ref' => $to_stopplace, 'label' => $to_name),
+					'departure_timestamp' => $dep_time,
+					'arrival_timestamp' => $arr_time,
+					'line_ref' => (string) $p['line_ref'],
+					'direction_type' => (string) $p['direction_type'],
+					'from_date' => (string) $j['from_date'],
+				);
 			}
 		}
 
 		$legs = self::filter_duplicate_legs($legs);
 		$legs = self::add_notices_to_legs($legs);
-		return self::sort_and_limit_legs($legs, $limit);
+		return self::sort_and_limit_legs($legs, $limit, $after_timestamp);
 	}
 
-	private static function find_train_legs_multi(array $from_nodes, array $to_nodes, $after_timestamp, $limit) {
+	private static function find_direct_train_legs($from_station, $to_station, $after_timestamp, $limit = 20) {
 		global $wpdb;
-		$legs = array();
-		$service_dates = self::candidate_service_dates($after_timestamp);
-		$dataset_from = self::train_dataset_from();
+		$from_station = strtolower(trim((string) $from_station));
+		$to_station = strtolower(trim((string) $to_station));
 
-		$from_refs = array();
-		foreach ($from_nodes as $node) {
-			if ($node['mode'] === 'train') {
-				$from_refs[] = $node['ref'];
-			}
-		}
-		$to_refs = array();
-		foreach ($to_nodes as $node) {
-			if ($node['mode'] === 'train') {
-				$to_refs[] = $node['ref'];
-			}
-		}
-
-		if (empty($from_refs) || empty($to_refs)) {
+		if ($from_station === '' || $to_station === '') {
 			return array();
 		}
 
-		$from_placeholders = implode(',', array_fill(0, count($from_refs), '%s'));
-		$to_placeholders = implode(',', array_fill(0, count($to_refs), '%s'));
+		$service_dates = self::candidate_service_dates($after_timestamp);
+		$dataset_from = self::train_dataset_from();
+		$legs = array();
 
 		foreach ($service_dates as $service_date) {
-			$min_seconds = max(0, self::seconds_from_service_midnight($service_date, $after_timestamp) - 600);
-			
-			$params = array_merge(
-				$from_refs,
-				array($min_seconds),
-				$to_refs,
-				array(self::leg_sql_limit($limit))
+			$min_seconds = max(
+				0,
+				self::seconds_from_service_midnight($service_date, $after_timestamp)
+					- self::REALTIME_DEPARTURE_LOOKBACK_SECONDS
 			);
 
 			$sql = '
-				SELECT j.journey_ref, j.train_number, j.footnote_ref, j.departure_seconds AS journey_departure_seconds,
-					d.train_type, d.line_code, d.destination_name,
-					so.station_code AS from_ref, sfo.station_name AS from_name,
-					sd.station_code AS to_ref, sfd.station_name AS to_name,
-					so.departure_seconds AS from_departure, so.arrival_seconds AS from_arrival, so.stop_order AS from_order,
-					sd.arrival_seconds AS to_arrival, sd.departure_seconds AS to_departure, sd.stop_order AS to_order,
-					f.run_bits, f.not_run_bits,
-					j.attributes
+				SELECT j.journey_ref, j.train_number, j.footnote_ref, j.train_type, j.attributes,
+					so.departure_seconds AS from_seconds, so.stop_order AS from_order,
+					sd.arrival_seconds AS to_seconds, sd.stop_order AS to_order,
+					d.direction_ref, fn.run_bits, s_from.station_name AS from_name, s_to.station_name AS to_name
 				FROM ' . self::table('ovtd', 'journey_stops') . ' so
 				INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' sd
 					ON sd.journey_ref = so.journey_ref
 					AND sd.stop_order > so.stop_order
 				INNER JOIN ' . self::table('ovtd', 'journeys') . ' j ON j.journey_ref = so.journey_ref
 				LEFT JOIN ' . self::table('ovtd', 'directions') . ' d ON d.direction_ref = j.direction_ref
-				LEFT JOIN ' . self::table('ovtd', 'stations') . ' sfo ON sfo.station_code = so.station_code
-				LEFT JOIN ' . self::table('ovtd', 'stations') . ' sfd ON sfd.station_code = sd.station_code
-				LEFT JOIN ' . self::table('ovtd', 'footnotes') . ' f ON f.footnote_ref = j.footnote_ref
-				WHERE so.station_code IN (' . $from_placeholders . ')
-					AND COALESCE(NULLIF(so.departure_seconds, -1), so.arrival_seconds) >= %d
-					AND sd.station_code IN (' . $to_placeholders . ')
-				ORDER BY COALESCE(NULLIF(so.departure_seconds, -1), so.arrival_seconds) ASC,
-					COALESCE(NULLIF(sd.arrival_seconds, -1), sd.departure_seconds) ASC
+				LEFT JOIN ' . self::table('ovtd', 'footnotes') . ' fn ON fn.footnote_ref = j.footnote_ref
+				LEFT JOIN ' . self::table('ovtd', 'stations') . ' s_from ON s_from.station_code = so.station_code
+				LEFT JOIN ' . self::table('ovtd', 'stations') . ' s_to ON s_to.station_code = sd.station_code
+				WHERE so.station_code = %s
+					AND sd.station_code = %s
+					AND so.departure_seconds >= %d
+				ORDER BY so.departure_seconds ASC
 				LIMIT %d
 			';
+			$rows = $wpdb->get_results($wpdb->prepare($sql, $from_station, $to_station, $min_seconds, $limit * 2), ARRAY_A);
 
-			$rows = $wpdb->get_results($wpdb->prepare($sql, $params), ARRAY_A);
-			if ($rows) {
-				foreach ($rows as $row) {
-					if (!self::footnote_matches_date($row, $service_date, $dataset_from)) {
-						continue;
-					}
-					$departure_seconds = (int) $row['from_departure'];
-					if ($departure_seconds < 0) {
-						$departure_seconds = (int) $row['from_arrival'];
-					}
-					$arrival_seconds = (int) $row['to_arrival'];
-					if ($arrival_seconds < 0) {
-						$arrival_seconds = (int) $row['to_departure'];
-					}
-					if ($departure_seconds < 0 || $arrival_seconds < 0) {
-						continue;
-					}
-					$departure_timestamp = self::timestamp_from_service_seconds($service_date, $departure_seconds);
-					$arrival_timestamp = self::timestamp_from_service_seconds($service_date, $arrival_seconds);
-					if ($departure_timestamp < $after_timestamp || $arrival_timestamp <= $departure_timestamp) {
-						continue;
-					}
-					$legs[] = array(
-						'mode' => 'train',
-						'journey_ref' => (string) $row['journey_ref'],
-						'service_date' => $service_date,
-						'from_order' => (int) $row['from_order'],
-						'to_order' => (int) $row['to_order'],
-						'line' => self::train_badge((string) $row['train_type']),
-						'line_name' => self::format_line_name(isset($row['line_code']) ? (string) $row['line_code'] : '', (string) $row['destination_name']),
-						'colour' => '',
-						'text_colour' => '',
-						'attributes' => isset($row['attributes']) ? (string) $row['attributes'] : '',
-						'from_node' => array('mode' => 'train', 'ref' => strtolower((string) $row['from_ref']), 'label' => (string) $row['from_name']),
-						'to_node' => array('mode' => 'train', 'ref' => strtolower((string) $row['to_ref']), 'label' => (string) $row['to_name']),
-						'departure_timestamp' => $departure_timestamp,
-						'arrival_timestamp' => $arrival_timestamp,
-					);
-				}
+			if (!$rows) {
+				continue;
 			}
-		}
-
-		return self::sort_and_limit_legs($legs, $limit);
-	}
-
-	private static function find_legs_multi(array $from_nodes, array $to_nodes, $after_timestamp, $limit) {
-		$legs = array();
-
-		$bus_from = array();
-		$train_from = array();
-		foreach ($from_nodes as $node) {
-			if ($node['mode'] === 'bus') {
-				$bus_from[] = $node;
-			} elseif ($node['mode'] === 'train') {
-				$train_from[] = $node;
-			}
-		}
-
-		$bus_to = array();
-		$train_to = array();
-		foreach ($to_nodes as $node) {
-			if ($node['mode'] === 'bus') {
-				$bus_to[] = $node;
-			} elseif ($node['mode'] === 'train') {
-				$train_to[] = $node;
-			}
-		}
-
-		if (!empty($bus_from) && !empty($bus_to)) {
-			$legs = array_merge($legs, self::find_bus_legs_multi($bus_from, $bus_to, $after_timestamp, $limit));
-		}
-		if (!empty($train_from) && !empty($train_to)) {
-			$legs = array_merge($legs, self::find_train_legs_multi($train_from, $train_to, $after_timestamp, $limit));
-		}
-
-		usort(
-			$legs,
-			function ($a, $b) {
-				if ($a['departure_timestamp'] === $b['departure_timestamp']) {
-					return $a['arrival_timestamp'] <=> $b['arrival_timestamp'];
-				}
-				return $a['departure_timestamp'] <=> $b['departure_timestamp'];
-			}
-		);
-
-		return array_slice($legs, 0, $limit);
-	}
-
-	private static function find_legs(array $from, $to, $after_timestamp, $limit) {
-		static $cache = array();
-
-		$to_key = $to === null ? '*' : self::node_key($to);
-		$cache_key = implode('|', array(self::node_key($from), $to_key, (string) (int) $after_timestamp, (string) (int) $limit));
-		if (isset($cache[$cache_key])) {
-			return $cache[$cache_key];
-		}
-
-		$legs = array();
-		if ($from['mode'] === 'bus' && ($to === null || $to['mode'] === 'bus')) {
-			$legs = array_merge($legs, self::find_bus_legs($from, $to, $after_timestamp, $limit));
-		}
-		if ($from['mode'] === 'train' && ($to === null || $to['mode'] === 'train')) {
-			$legs = array_merge($legs, self::find_train_legs($from, $to, $after_timestamp, $limit));
-		}
-
-		usort(
-			$legs,
-			function ($a, $b) {
-				if ($a['departure_timestamp'] === $b['departure_timestamp']) {
-					return $a['arrival_timestamp'] <=> $b['arrival_timestamp'];
-				}
-				return $a['departure_timestamp'] <=> $b['departure_timestamp'];
-			}
-		);
-
-		$result = array_slice($legs, 0, $limit);
-		$cache[$cache_key] = $result;
-		return $result;
-	}
-
-	private static function find_bus_legs(array $from, $to, $after_timestamp, $limit) {
-		global $wpdb;
-		$legs = array();
-		$service_dates = self::candidate_service_dates($after_timestamp);
-		$destination_sql = '';
-		$destination_params = array();
-		if ($to !== null) {
-			$destination_sql = 'AND qd.stopplace_code = %s';
-			$destination_params[] = $to['ref'];
-		}
-
-		foreach ($service_dates as $service_date) {
-			$min_seconds = max(0, self::seconds_from_service_midnight($service_date, $after_timestamp) - 600);
-			$params = array_merge(
-				array($from['ref'], $service_date, $service_date, $min_seconds),
-				$destination_params,
-				array(self::leg_sql_limit($limit))
-			);
-			$rows = $wpdb->get_results(
-				$wpdb->prepare(
-					'
-					SELECT DISTINCT j.journey_ref, j.departure_seconds, a.from_date, a.to_date, a.valid_day_bits,
-						l.public_code, l.line_name, l.colour, l.text_colour,
-						slp.destination_display,
-						fo.service_journey_pattern_ref, fo.time_demand_type_ref,
-						fo.offset_seconds AS from_offset, fo.stop_order AS from_order,
-						fd.offset_seconds AS to_offset, fd.stop_order AS to_order,
-						spf.stopplace_code AS from_ref, spf.stopplace_name AS from_name,
-						spd.stopplace_code AS to_ref, spd.stopplace_name AS to_name,
-						fo.line_ref, fo.direction_type
-					FROM ' . self::table('ovhi', 'stop_offsets') . ' fo
-					INNER JOIN ' . self::table('ovhi', 'assignments') . ' af ON af.scheduled_stop_point_ref = fo.scheduled_stop_point_ref
-					INNER JOIN ' . self::table('ovhi', 'quays') . ' qf ON qf.quay_code = af.quay_code
-					INNER JOIN ' . self::table('ovhi', 'stopplaces') . ' spf ON spf.stopplace_code = qf.stopplace_code
-					INNER JOIN ' . self::table('ovhi', 'stop_offsets') . ' fd
-						ON fd.service_journey_pattern_ref = fo.service_journey_pattern_ref
-						AND fd.time_demand_type_ref = fo.time_demand_type_ref
-						AND fd.stop_order > fo.stop_order
-					INNER JOIN ' . self::table('ovhi', 'assignments') . ' ad ON ad.scheduled_stop_point_ref = fd.scheduled_stop_point_ref
-					INNER JOIN ' . self::table('ovhi', 'quays') . ' qd ON qd.quay_code = ad.quay_code
-					INNER JOIN ' . self::table('ovhi', 'stopplaces') . ' spd ON spd.stopplace_code = qd.stopplace_code
-					INNER JOIN ' . self::table('ovhi', 'journeys') . ' j
-						ON j.service_journey_pattern_ref = fo.service_journey_pattern_ref
-						AND j.time_demand_type_ref = fo.time_demand_type_ref
-					INNER JOIN ' . self::table('ovhi', 'availability') . ' a ON a.availability_ref = j.availability_ref
-					LEFT JOIN ' . self::table('ovhi', 'lines') . ' l ON l.line_ref = fo.line_ref
-					LEFT JOIN ' . self::table('ovhi', 'stop_line_patterns') . ' slp
-						ON slp.quay_code = qf.quay_code
-						AND slp.line_ref = fo.line_ref
-						AND slp.direction_type = fo.direction_type
-						AND slp.service_journey_pattern_ref = fo.service_journey_pattern_ref
-					WHERE qf.stopplace_code = %s
-						AND fo.for_boarding = 1
-						AND fd.for_alighting = 1
-						AND a.from_date <= %s
-						AND a.to_date >= %s
-						AND (j.departure_seconds + fo.offset_seconds) >= %d
-						' . $destination_sql . '
-					ORDER BY (j.departure_seconds + fo.offset_seconds) ASC, (j.departure_seconds + fd.offset_seconds) ASC
-					LIMIT %d
-					',
-					$params
-				),
-				ARRAY_A
-			);
-
-			foreach ($rows as $row) {
-				if (!self::availability_matches_date($row, $service_date)) {
-					continue;
-				}
-				$departure_timestamp = self::timestamp_from_service_seconds($service_date, (int) $row['departure_seconds'] + (int) $row['from_offset']);
-				$arrival_timestamp = self::timestamp_from_service_seconds($service_date, (int) $row['departure_seconds'] + (int) $row['to_offset']);
-				if ($departure_timestamp < $after_timestamp || $arrival_timestamp <= $departure_timestamp) {
-					continue;
-				}
-				$legs[] = array(
-					'mode' => 'bus',
-					'journey_ref' => (string) $row['journey_ref'],
-					'service_date' => $service_date,
-					'base_departure_seconds' => (int) $row['departure_seconds'],
-					'service_journey_pattern_ref' => (string) $row['service_journey_pattern_ref'],
-					'time_demand_type_ref' => (string) $row['time_demand_type_ref'],
-					'from_order' => (int) $row['from_order'],
-					'to_order' => (int) $row['to_order'],
-					'line' => trim((string) $row['public_code']) !== '' ? trim((string) $row['public_code']) : 'Bus',
-					'line_name' => self::bus_direction_label($row),
-					'colour' => self::sanitize_hex_colour(isset($row['colour']) ? (string) $row['colour'] : ''),
-					'text_colour' => self::sanitize_hex_colour(isset($row['text_colour']) ? (string) $row['text_colour'] : ''),
-					'from_node' => array('mode' => 'bus', 'ref' => (string) $row['from_ref'], 'label' => (string) $row['from_name']),
-					'to_node' => array('mode' => 'bus', 'ref' => (string) $row['to_ref'], 'label' => (string) $row['to_name']),
-					'departure_timestamp' => $departure_timestamp,
-					'arrival_timestamp' => $arrival_timestamp,
-					'line_ref' => (string) $row['line_ref'],
-					'direction_type' => (string) $row['direction_type'],
-					'from_date' => (string) $row['from_date'],
-				);
-			}
-		}
-
-		$legs = self::filter_duplicate_legs($legs);
-		$legs = self::add_notices_to_legs($legs);
-		return self::sort_and_limit_legs($legs, $limit);
-	}
-
-	private static function filter_duplicate_legs(array $legs) {
-		if (empty($legs)) {
-			return array();
-		}
-
-		// Group by line_ref, direction_type, base_departure_seconds, and service_date
-		$groups = array();
-		foreach ($legs as $leg) {
-			$key = $leg['line_ref'] . '|' . $leg['direction_type'] . '|' . $leg['base_departure_seconds'] . '|' . $leg['service_date'];
-			$groups[$key][] = $leg;
-		}
-
-		$filtered = array();
-		foreach ($groups as $key => $group) {
-			if (count($group) > 1) {
-				// Sort by from_date descending
-				usort($group, function ($a, $b) {
-					return strcmp($b['from_date'], $a['from_date']);
-				});
-			}
-			$filtered[] = $group[0];
-		}
-
-		return $filtered;
-	}
-
-	private static function find_train_legs(array $from, $to, $after_timestamp, $limit) {
-		global $wpdb;
-		$legs = array();
-		$service_dates = self::candidate_service_dates($after_timestamp);
-		$dataset_from = self::train_dataset_from();
-		$destination_sql = '';
-		$destination_params = array();
-		if ($to !== null) {
-			$destination_sql = 'AND sd.station_code = %s';
-			$destination_params[] = $to['ref'];
-		}
-
-		foreach ($service_dates as $service_date) {
-			$min_seconds = max(0, self::seconds_from_service_midnight($service_date, $after_timestamp) - 600);
-			$params = array_merge(
-				array($from['ref'], $min_seconds),
-				$destination_params,
-				array(self::leg_sql_limit($limit))
-			);
-			$rows = $wpdb->get_results(
-				$wpdb->prepare(
-					'
-					SELECT j.journey_ref, j.train_number, j.footnote_ref, j.departure_seconds AS journey_departure_seconds,
-						d.train_type, d.line_code, d.destination_name,
-						so.station_code AS from_ref, sfo.station_name AS from_name,
-						sd.station_code AS to_ref, sfd.station_name AS to_name,
-						so.departure_seconds AS from_departure, so.arrival_seconds AS from_arrival, so.stop_order AS from_order,
-						sd.arrival_seconds AS to_arrival, sd.departure_seconds AS to_departure, sd.stop_order AS to_order,
-						f.run_bits, f.not_run_bits,
-						j.attributes
-					FROM ' . self::table('ovtd', 'journey_stops') . ' so
-					INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' sd
-						ON sd.journey_ref = so.journey_ref
-						AND sd.stop_order > so.stop_order
-					INNER JOIN ' . self::table('ovtd', 'journeys') . ' j ON j.journey_ref = so.journey_ref
-					LEFT JOIN ' . self::table('ovtd', 'directions') . ' d ON d.direction_ref = j.direction_ref
-					LEFT JOIN ' . self::table('ovtd', 'stations') . ' sfo ON sfo.station_code = so.station_code
-					LEFT JOIN ' . self::table('ovtd', 'stations') . ' sfd ON sfd.station_code = sd.station_code
-					LEFT JOIN ' . self::table('ovtd', 'footnotes') . ' f ON f.footnote_ref = j.footnote_ref
-					WHERE so.station_code = %s
-						AND COALESCE(NULLIF(so.departure_seconds, -1), so.arrival_seconds) >= %d
-						' . $destination_sql . '
-					ORDER BY COALESCE(NULLIF(so.departure_seconds, -1), so.arrival_seconds) ASC,
-						COALESCE(NULLIF(sd.arrival_seconds, -1), sd.departure_seconds) ASC
-					LIMIT %d
-					',
-					$params
-				),
-				ARRAY_A
-			);
 
 			foreach ($rows as $row) {
 				if (!self::footnote_matches_date($row, $service_date, $dataset_from)) {
 					continue;
 				}
-				$departure_seconds = (int) $row['from_departure'];
-				if ($departure_seconds < 0) {
-					$departure_seconds = (int) $row['from_arrival'];
-				}
-				$arrival_seconds = (int) $row['to_arrival'];
-				if ($arrival_seconds < 0) {
-					$arrival_seconds = (int) $row['to_departure'];
-				}
-				if ($departure_seconds < 0 || $arrival_seconds < 0) {
+
+				$dep_time = self::timestamp_from_service_seconds($service_date, (int) $row['from_seconds']);
+				$arr_time = self::timestamp_from_service_seconds($service_date, (int) $row['to_seconds']);
+
+				if ($arr_time <= $dep_time) {
 					continue;
 				}
-				$departure_timestamp = self::timestamp_from_service_seconds($service_date, $departure_seconds);
-				$arrival_timestamp = self::timestamp_from_service_seconds($service_date, $arrival_seconds);
-				if ($departure_timestamp < $after_timestamp || $arrival_timestamp <= $departure_timestamp) {
-					continue;
-				}
+
+				$train_type = isset($row['train_type']) ? trim((string) $row['train_type']) : 'Trein';
+				$train_badge = self::train_badge($train_type);
+
 				$legs[] = array(
 					'mode' => 'train',
+					'service_mode' => 'train',
 					'journey_ref' => (string) $row['journey_ref'],
 					'service_date' => $service_date,
 					'from_order' => (int) $row['from_order'],
 					'to_order' => (int) $row['to_order'],
-					'line' => self::train_badge((string) $row['train_type']),
-					'line_name' => self::format_line_name(isset($row['line_code']) ? (string) $row['line_code'] : '', (string) $row['destination_name']),
-					'colour' => '',
-					'text_colour' => '',
+					'line' => $train_badge,
+					'line_name' => $train_type,
+					'colour' => '#003082',
+					'text_colour' => '#FFFFFF',
+					'from_node' => array('mode' => 'train', 'ref' => $from_station, 'label' => (string) $row['from_name']),
+					'to_node' => array('mode' => 'train', 'ref' => $to_station, 'label' => (string) $row['to_name']),
+					'departure_timestamp' => $dep_time,
+					'arrival_timestamp' => $arr_time,
 					'attributes' => isset($row['attributes']) ? (string) $row['attributes'] : '',
-					'from_node' => array('mode' => 'train', 'ref' => (string) $row['from_ref'], 'label' => (string) $row['from_name']),
-					'to_node' => array('mode' => 'train', 'ref' => (string) $row['to_ref'], 'label' => (string) $row['to_name']),
-					'departure_timestamp' => $departure_timestamp,
-					'arrival_timestamp' => $arrival_timestamp,
 				);
 			}
 		}
 
-		return self::sort_and_limit_legs($legs, $limit);
+		$legs = self::filter_duplicate_legs($legs);
+		return self::sort_and_limit_legs($legs, $limit, $after_timestamp);
 	}
 
-	private static function leg_sql_limit($limit) {
-		$limit = max(1, (int) $limit);
-		return min(self::LEG_SQL_LIMIT_MAX, max(30, $limit * self::LEG_SQL_LIMIT_MULTIPLIER));
-	}
+	private static function find_bus_bus_transfers($from_stopplace, $to_stopplace, $after_timestamp, $min_transfer_seconds, $limit, array $transfer_map, array $origin_cluster_keys, array $dest_cluster_keys) {
+		global $wpdb;
+		$from_info = self::lookup_stop_refs_and_names(array($from_stopplace));
+		$to_info = self::lookup_stop_refs_and_names(array($to_stopplace));
 
-	private static function render_results(array $itineraries, array $nodes, $min_transfer_seconds, $page, $page_size) {
-		if (empty($itineraries)) {
-			return '<p>Geen geplande reis gevonden. Controleer ook of een bus-trein-overstap expliciet gekoppeld moet worden.</p>';
+		if (empty($from_info['refs']) || empty($to_info['refs'])) {
+			return array();
 		}
 
-		$page = max(0, (int) $page);
-		$page_size = max(1, (int) $page_size);
-		$offset = $page * $page_size;
-		$visible_itineraries = array_slice($itineraries, $offset, $page_size);
-		$has_previous = $page > 0;
-		$has_next = count($itineraries) > ($offset + $page_size);
+		$from_ph = implode(',', array_fill(0, count($from_info['refs']), '%s'));
+		$from_patterns = $wpdb->get_col($wpdb->prepare('
+			SELECT DISTINCT service_journey_pattern_ref
+			FROM ' . self::table('ovhi', 'stop_offsets') . '
+			WHERE scheduled_stop_point_ref IN (' . $from_ph . ') AND for_boarding = 1
+		', $from_info['refs']));
 
-		if (empty($visible_itineraries) && $page > 0) {
-			return self::render_result_nav($page, $has_previous, false, $page_size) . '<p>Er zijn geen verdere geplande reizen gevonden.</p>';
+		$to_ph = implode(',', array_fill(0, count($to_info['refs']), '%s'));
+		$to_patterns = $wpdb->get_col($wpdb->prepare('
+			SELECT DISTINCT service_journey_pattern_ref
+			FROM ' . self::table('ovhi', 'stop_offsets') . '
+			WHERE scheduled_stop_point_ref IN (' . $to_ph . ') AND for_alighting = 1
+		', $to_info['refs']));
+
+		if (empty($from_patterns) || empty($to_patterns)) {
+			return array();
 		}
 
-		$html = '<div class="ovrp-results">';
-		$html .= '<p class="ovrp-note">Geplande opties ' . esc_html((string) ($offset + 1)) . '-' . esc_html((string) ($offset + count($visible_itineraries))) . ', zonder realtime vertragingen.</p>';
-		$html .= self::render_result_nav($page, $has_previous, $has_next, $page_size);
-		foreach ($visible_itineraries as $itinerary) {
-			$first = $itinerary['legs'][0];
-			$last = $itinerary['legs'][count($itinerary['legs']) - 1];
-			$has_train = false;
-$has_bus = false;
+		$fp_ph = implode(',', array_fill(0, count($from_patterns), '%s'));
+		$tp_ph = implode(',', array_fill(0, count($to_patterns), '%s'));
 
-foreach ($itinerary['legs'] as $leg) {
+		$from_stopplaces = $wpdb->get_col($wpdb->prepare('
+			SELECT DISTINCT q.stopplace_code
+			FROM ' . self::table('ovhi', 'stop_offsets') . ' fo
+			INNER JOIN ' . self::table('ovhi', 'assignments') . ' af ON af.scheduled_stop_point_ref = fo.scheduled_stop_point_ref
+			INNER JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = af.quay_code
+			WHERE fo.service_journey_pattern_ref IN (' . $fp_ph . ')
+				AND fo.for_alighting = 1
+		', $from_patterns));
 
-    if ($leg['mode'] === 'train') {
-        $has_train = true;
-    }
+		$to_stopplaces = $wpdb->get_col($wpdb->prepare('
+			SELECT DISTINCT q.stopplace_code
+			FROM ' . self::table('ovhi', 'stop_offsets') . ' to_stops
+			INNER JOIN ' . self::table('ovhi', 'assignments') . ' ad ON ad.scheduled_stop_point_ref = to_stops.scheduled_stop_point_ref
+			INNER JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ad.quay_code
+			WHERE to_stops.service_journey_pattern_ref IN (' . $tp_ph . ')
+				AND to_stops.for_boarding = 1
+		', $to_patterns));
 
-    if ($leg['mode'] === 'bus') {
-        $has_bus = true;
-    }
-}
+		if (empty($from_stopplaces) || empty($to_stopplaces)) {
+			return array();
+		}
 
-if ($has_train && $has_bus) {
-    $badge_text = 'T+B';
-} elseif ($has_train) {
-    $badge_text = 'Trein';
-} else {
-    $badge_text = 'Bus';
-}
-			$html .= '<article class="ovrp-card" role="button" tabindex="0" aria-label="Toon alle tussenhaltes van deze reis">';
-			$html .= '<div class="ovrp-card-head">';
-			$html .= self::render_badge($first, 'ovrp-mobile-badge', $badge_text);
-			$html .= '<span class="ovrp-card-trip">' . esc_html(self::format_timestamp($first['departure_timestamp']) . ' - ' . self::format_timestamp($last['arrival_timestamp'])) . ' van ' . esc_html(self::node_label($first['from_node'], $nodes)). ' naar ' . esc_html(self::node_label($last['to_node'], $nodes)) . '</span>';
-			$html .= '<span class="ovrp-card-action">Alle haltes</span>';
-			$html .= '</div>';
-			$html .= '<div class="ovrp-card-meta">' . esc_html(self::duration_label($last['arrival_timestamp'] - $first['departure_timestamp'])) . ' / ' . esc_html((string) (count($itinerary['legs']) - 1)) . ' overstap(pen)</div>';
-			$html .= '<div class="ovrp-mobile-card-stops">';
-			foreach ($itinerary['legs'] as $index => $leg) {
-				if ($index > 0) {
-					$previous = $itinerary['legs'][$index - 1];
-					$html .= '<div class="ovrp-transfer">Overstap: ' . esc_html(self::duration_label($leg['departure_timestamp'] - $previous['arrival_timestamp'])) . '</div>';
+		$common_stopplaces = array_values(array_unique(array_intersect($from_stopplaces, $to_stopplaces)));
+		$linked_transfer_pairs = array();
+		$seen_pairs = array();
+
+		foreach ($common_stopplaces as $sp) {
+			$linked_transfer_pairs[] = array('from_sp' => $sp, 'to_sp' => $sp, 'walk_seconds' => 0);
+			$seen_pairs[$sp . '|' . $sp] = true;
+		}
+
+		if (empty($transfer_map)) {
+			$transfer_map = self::build_auto_transfer_map();
+		}
+
+		$to_set = array_flip($to_stopplaces);
+		foreach ($from_stopplaces as $f_sp) {
+			$k = 'bus:' . $f_sp;
+			if (!empty($transfer_map[$k])) {
+				foreach ($transfer_map[$k] as $t) {
+					if ($t['node']['mode'] === 'bus') {
+						$target_sp = $t['node']['ref'];
+						$pair_key = $f_sp . '|' . $target_sp;
+						if (isset($to_set[$target_sp]) && !isset($seen_pairs[$pair_key])) {
+							$linked_transfer_pairs[] = array(
+								'from_sp' => $f_sp,
+								'to_sp' => $target_sp,
+								'walk_seconds' => (int) $t['seconds'],
+							);
+							$seen_pairs[$pair_key] = true;
+						}
+					}
 				}
-				$html .= '<div class="ovrp-mobile-stop-row">';
-				$html .= '<span>' . self::render_badge($leg, 'ovrp-badge', ($leg['mode'] === 'train' ? 'Trein ' : 'Buslijn ') . $leg['line']) . ' ' . esc_html(self::node_label($leg['from_node'], $nodes)) . ' naar ' . esc_html(self::node_label($leg['to_node'], $nodes)) . '</span>';
-				$html .= '<strong>' . esc_html(self::format_timestamp($leg['departure_timestamp']) . '-' . self::format_timestamp($leg['arrival_timestamp'])) . '</strong>';
-				if ($leg['line_name'] !== '') {
-					$html .= '<small>' . esc_html($leg['line_name']) . '</small>';
-				}
-				$amenity_html = self::render_amenity_icons($leg);
-				if ($amenity_html !== '') {
-					$html .= '<div class="ovrp-amenities">' . $amenity_html . '</div>';
-				}
-				if (!empty($leg['notice'])) {
-					$html .= '<div class="ovrp-leg-notice">⚠️ ' . esc_html($leg['notice']) . '</div>';
-				}
-				$html .= '</div>';
-			}
-			$html .= '</div>';
-			$html .= self::render_itinerary_detail($itinerary, $nodes);
-			$html .= '</article>';
-		}
-		$html .= self::render_result_nav($page, $has_previous, $has_next, $page_size);
-		$html .= '</div>';
-		return $html;
-	}
-
-	private static function render_result_nav($page, $has_previous, $has_next, $page_size) {
-		if (!$has_previous && !$has_next) {
-			return '';
-		}
-
-		$html = '<nav class="ovrp-result-nav" aria-label="Reisopties">';
-		if ($has_previous) {
-			$html .= '<a href="' . esc_url(self::page_url(max(0, (int) $page - 1))) . '">&larr; Vorige ' . esc_html((string) $page_size) . ' ritten</a>';
-		} else {
-			$html .= '<span></span>';
-		}
-		if ($has_next) {
-			$html .= '<a href="' . esc_url(self::page_url((int) $page + 1)) . '">Volgende ' . esc_html((string) $page_size) . ' ritten &rarr;</a>';
-		}
-		$html .= '</nav>';
-		return $html;
-	}
-
-	private static function render_badge(array $leg, $class_name, $label) {
-		$background = isset($leg['colour']) ? self::sanitize_hex_colour((string) $leg['colour']) : '';
-		$text = isset($leg['text_colour']) ? self::sanitize_hex_colour((string) $leg['text_colour']) : '';
-		$style = '';
-		if ($background !== '') {
-			if ($text === '') {
-				$text = self::contrast_text_colour($background);
-			}
-			$style = ' style="background-color:' . esc_attr($background) . ';color:' . esc_attr($text) . ';"';
-		}
-		return '<span class="' . esc_attr($class_name) . '"' . $style . '>' . esc_html($label) . '</span>';
-	}
-
-	private static function render_itinerary_detail(array $itinerary, array $nodes) {
-		$html = '<div class="ovrp-mobile-detail" hidden>';
-		$html .= '<div class="ovrp-mobile-detail-title">Volledige reis</div>';
-		foreach ($itinerary['legs'] as $index => $leg) {
-			if ($index > 0) {
-				$previous = $itinerary['legs'][$index - 1];
-				$html .= '<div class="ovrp-mobile-detail-row ovrp-mobile-detail-transfer"><span>Overstap</span><strong>' . esc_html(self::duration_label($leg['departure_timestamp'] - $previous['arrival_timestamp'])) . '</strong></div>';
-			}
-			$html .= '<div class="ovrp-mobile-detail-title">' . esc_html(($leg['mode'] === 'train' ? 'Trein ' : 'Bus ') . $leg['line']) . ': ' . esc_html(self::node_label($leg['from_node'], $nodes)) . ' naar ' . esc_html(self::node_label($leg['to_node'], $nodes)) . '</div>';
-			$detail_amenity_html = self::render_amenity_icons($leg);
-			if ($detail_amenity_html !== '') {
-				$html .= '<div class="ovrp-amenities ovrp-detail-amenities">' . $detail_amenity_html . '</div>';
-			}
-			if (!empty($leg['notice'])) {
-				$html .= '<div class="ovrp-mobile-detail-notice">⚠️ ' . esc_html($leg['notice']) . '</div>';
-			}
-			$rows = self::get_leg_detail_rows($leg);
-			foreach ($rows as $row) {
-				$html .= '<div class="ovrp-mobile-detail-row">';
-				$html .= '<span>' . esc_html($row['name']);
-				if (!empty($row['platform'])) {
-					$html .= '<small>' . esc_html($row['platform']) . '</small>';
-				}
-				$html .= '</span>';
-				$html .= '<strong>' . esc_html($row['time']) . '</strong>';
-				$html .= '</div>';
 			}
 		}
-		$html .= '</div>';
-		return $html;
-	}
 
-	/**
-	 * Returns HTML for amenity icons (rolstoel, wifi, toilet, fiets, stiltezone)
-	 * based on IFF journey attributes stored in the 'attributes' field of a leg.
-	 * Only shown for train legs; bus legs have no IFF attribute data.
-	 */
-	private static function render_amenity_icons(array $leg) {
-		if ($leg['mode'] !== 'train' || empty($leg['attributes'])) {
-			return '';
-		}
+		$from_node = self::lookup_node(array('mode' => 'bus', 'ref' => $from_stopplace));
+		$to_node = self::lookup_node(array('mode' => 'bus', 'ref' => $to_stopplace));
+		$direct_dist = ($from_node && $to_node) ? self::coordinate_distance_meters($from_node, $to_node) : null;
 
-		$raw = (string) $leg['attributes'];
-		// IFF attributes are stored as a comma- or space-separated list of codes
-		$codes = preg_split('/[\s,]+/', strtoupper($raw), -1, PREG_SPLIT_NO_EMPTY);
-		if (empty($codes)) {
-			return '';
-		}
-
-		// Map: attribute code => [title, SVG path]
-		$amenity_map = array(
-			// Rolstoel toegankelijk
-			'ROL'  => array(
-				'title' => 'Rolstoel toegankelijk',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="4" r="1"/><path d="m18 8-4-1h-1.5c-.8 0-1.5.6-1.7 1.4L9.2 14H6"/><path d="M9 18h5l2.7 5"/><circle cx="10" cy="18" r="3"/><path d="M13 18a3 3 0 0 1-3-3"/></svg>',
-			),
-			// Niet rolstoel toegankelijk
-			'NROL' => array(
-				'title' => 'Niet rolstoel toegankelijk',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="4" r="1"/><path d="m18 8-4-1h-1.5c-.8 0-1.5.6-1.7 1.4L9.2 14H6"/><path d="M9 18h5l2.7 5"/><circle cx="10" cy="18" r="3"/><path d="M13 18a3 3 0 0 1-3-3"/><line x1="22" y1="2" x2="2" y2="22"/></svg>',
-			),
-			// Wifi beschikbaar
-			'WIFI' => array(
-				'title' => 'Wifi beschikbaar',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M5 13a10 10 0 0 1 14 0"/><path d="M1.5 9.5a15 15 0 0 1 21 0"/></svg>',
-			),
-			// Toilet / Sprinter zonder toilet (negatief signaal)
-			'SPRZ' => array(
-				'title' => 'Geen toilet aan boord',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 22V12h4v10"/><path d="M12 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/><path d="M6 12h12"/><path d="M14 7h-4L7 11v5h2v6h6v-6h2v-5z"/><line x1="22" y1="2" x2="2" y2="22"/></svg>',
-			),
-			// Restauratie / Bar / Bistro / Kops (voedsel en drank)
-			'REST' => array(
-				'title' => 'Restauratie aan boord',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>',
-			),
-			'BAR'  => array(
-				'title' => 'Bar/Buffet aan boord',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>',
-			),
-			'BIST' => array(
-				'title' => 'Bistro aan boord',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>',
-			),
-			'KOPS' => array(
-				'title' => 'Warme en koude dranken',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>',
-			),
-			// Fiets meenemen mogelijk
-			'FIET' => array(
-				'title' => 'Fietsvervoer mogelijk',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="2.5"/><circle cx="5.5" cy="17.5" r="2.5"/><path d="M9 17.5h6"/><path d="M12 11.5V14"/><path d="M12 11.5 16 7.5h1.5"/><path d="M16 11.5h-5.5l-3.5-7H3"/></svg>',
-			),
-			// Fiets meenemen beperkt mogelijk
-			'FMBM' => array(
-				'title' => 'Fiets meenemen beperkt mogelijk',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="2.5"/><circle cx="5.5" cy="17.5" r="2.5"/><path d="M9 17.5h6"/><path d="M12 11.5V14"/><path d="M12 11.5 16 7.5h1.5"/><path d="M16 11.5h-5.5l-3.5-7H3"/><path d="M12 2v3"/><circle cx="12" cy="7" r="0.5" fill="white"/></svg>',
-			),
-			// Fiets NIET meenemen
-			'FINI' => array(
-				'title' => 'Fiets meenemen niet mogelijk',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="2.5"/><circle cx="5.5" cy="17.5" r="2.5"/><path d="M9 17.5h6"/><path d="M12 11.5V14"/><path d="M12 11.5 16 7.5h1.5"/><path d="M16 11.5h-5.5l-3.5-7H3"/><line x1="22" y1="2" x2="2" y2="22"/></svg>',
-			),
-			// Stiltezone
-			'STIL' => array(
-				'title' => 'Stiltezone aanwezig',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>',
-			),
-			// Stopcontacten
-			'STOP' => array(
-				'title' => 'Stopcontacten beschikbaar',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v6"/><path d="M6 8h12v6a6 6 0 0 1-12 0V8Z"/><path d="m9 14-.5 6a1 1 0 0 0 1 1h5a1 1 0 0 0 1-1l-.5-6"/></svg>',
-			),
-			// Ligwagen
-			'LIGW' => array(
-				'title' => 'Ligwagen',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><circle cx="6" cy="12" r="2"/></svg>',
-			),
-			// Slaapwagen
-			'SLP'  => array(
-				'title' => 'Slaapwagen',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><circle cx="6" cy="12" r="2"/></svg>',
-			),
-			// Eerste klas
-			'EKL'  => array(
-				'title' => 'Eerste klas',
-				'svg'   => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
-			),
-		);
-
-		// Deduplicate: show REST/BAR/BIST/KOPS as a single icon
-		$shown = array();
-		$html = '';
-		$food_codes = array('REST', 'BAR', 'BIST', 'KOPS');
-		$food_shown = false;
-
-		foreach ($codes as $code) {
-			if (in_array($code, $food_codes, true)) {
-				if ($food_shown) {
-					continue;
-				}
-				$food_shown = true;
-				$code = 'REST'; // normalize to single representative
-			}
-			if (!isset($amenity_map[$code]) || isset($shown[$code])) {
+		$valid_pairs = array();
+		foreach ($linked_transfer_pairs as $pair) {
+			$f_k = 'bus:' . $pair['from_sp'];
+			$t_k = 'bus:' . $pair['to_sp'];
+			if (isset($origin_cluster_keys[$f_k]) || isset($origin_cluster_keys[$t_k])) {
 				continue;
 			}
-			$shown[$code] = true;
-			$item = $amenity_map[$code];
-			$html .= '<span class="ovrp-amenity" data-title="' . esc_attr($item['title']) . '" aria-label="' . esc_attr($item['title']) . '">' . $item['svg'] . '</span>';
+			if (isset($dest_cluster_keys[$f_k]) || isset($dest_cluster_keys[$t_k])) {
+				continue;
+			}
+			$valid_pairs[] = $pair;
 		}
 
-		return $html;
+		if (empty($valid_pairs)) {
+			return array();
+		}
+
+		usort($valid_pairs, function ($a, $b) use ($from_node, $to_node, $direct_dist) {
+			$score_a = self::calculate_transfer_detour_score($a['from_sp'], $from_node, $to_node, $direct_dist) + $a['walk_seconds'];
+			$score_b = self::calculate_transfer_detour_score($b['from_sp'], $from_node, $to_node, $direct_dist) + $b['walk_seconds'];
+			return $score_a <=> $score_b;
+		});
+
+		$top_pairs = array_slice($valid_pairs, 0, 8);
+		$itineraries = array();
+
+		foreach ($top_pairs as $pair) {
+			$arr_sp = $pair['from_sp'];
+			$dep_sp = $pair['to_sp'];
+			$walk_sec = $pair['walk_seconds'];
+
+			$leg1_candidates = self::find_direct_bus_legs($from_stopplace, $arr_sp, $after_timestamp, 4);
+			$found_this_hub = 0;
+			foreach ($leg1_candidates as $leg1) {
+				$min_dep = self::leg_arrival_timestamp($leg1) + $walk_sec + $min_transfer_seconds;
+				$leg2_candidates = self::find_direct_bus_legs($dep_sp, $to_stopplace, $min_dep, 2);
+				foreach ($leg2_candidates as $leg2) {
+					if (self::is_same_line_opposite_direction($leg1, $leg2)) {
+						continue;
+					}
+					$itineraries[] = array('legs' => array($leg1, $leg2));
+					$found_this_hub++;
+					if ($found_this_hub >= 3) {
+						break;
+					}
+				}
+			}
+			if (count($itineraries) >= $limit * 3) {
+				break;
+			}
+		}
+
+		return $itineraries;
+	}
+
+	private static function calculate_transfer_detour_score($transfer_sp, ?array $from_node, ?array $to_node, $direct_dist) {
+		if (!$from_node || !$to_node || $direct_dist === null) {
+			return 1000;
+		}
+		$t_node = self::lookup_node(array('mode' => 'bus', 'ref' => $transfer_sp));
+		if (!$t_node) {
+			return 2000;
+		}
+		$d1 = self::coordinate_distance_meters($from_node, $t_node);
+		$d2 = self::coordinate_distance_meters($t_node, $to_node);
+		if ($d1 === null || $d2 === null) {
+			return 2000;
+		}
+		return max(0, (int) round(($d1 + $d2) - $direct_dist));
+	}
+
+	private static function find_bus_train_transfers($from_stopplace, $to_station, $after_timestamp, $min_transfer_seconds, $limit, array $transfer_map, array $origin_cluster_keys, array $dest_cluster_keys) {
+		$station_nodes = self::get_train_stations_reachable_by_bus($from_stopplace, $transfer_map);
+		$itineraries = array();
+
+		foreach ($station_nodes as $st_info) {
+			$st_code = $st_info['station_code'];
+			$bus_sp = $st_info['bus_stopplace'];
+			$walk_sec = $st_info['walk_seconds'];
+
+			if (isset($origin_cluster_keys['train:' . $st_code]) || isset($dest_cluster_keys['train:' . $st_code])) {
+				continue;
+			}
+
+			$leg1_candidates = self::find_direct_bus_legs($from_stopplace, $bus_sp, $after_timestamp, 4);
+			$found_this_station = 0;
+			foreach ($leg1_candidates as $leg1) {
+				$min_dep = self::leg_arrival_timestamp($leg1) + $walk_sec + $min_transfer_seconds;
+				$leg2_candidates = self::find_direct_train_legs($st_code, $to_station, $min_dep, 2);
+				foreach ($leg2_candidates as $leg2) {
+					$itineraries[] = array('legs' => array($leg1, $leg2));
+					$found_this_station++;
+					if ($found_this_station >= 3) {
+						break;
+					}
+				}
+			}
+			if (count($itineraries) >= $limit * 3) {
+				break;
+			}
+		}
+
+		return $itineraries;
+	}
+
+	private static function find_train_bus_transfers($from_station, $to_stopplace, $after_timestamp, $min_transfer_seconds, $limit, array $transfer_map, array $origin_cluster_keys, array $dest_cluster_keys) {
+		$station_nodes = self::get_train_stations_with_direct_bus_to($to_stopplace, $transfer_map);
+		$itineraries = array();
+
+		foreach ($station_nodes as $st_info) {
+			$st_code = $st_info['station_code'];
+			$bus_sp = $st_info['bus_stopplace'];
+			$walk_sec = $st_info['walk_seconds'];
+
+			if (isset($origin_cluster_keys['train:' . $st_code]) || isset($dest_cluster_keys['train:' . $st_code])) {
+				continue;
+			}
+
+			$leg1_candidates = self::find_direct_train_legs($from_station, $st_code, $after_timestamp, 4);
+			$found_this_station = 0;
+			foreach ($leg1_candidates as $leg1) {
+				$min_dep = self::leg_arrival_timestamp($leg1) + $walk_sec + $min_transfer_seconds;
+				$leg2_candidates = self::find_direct_bus_legs($bus_sp, $to_stopplace, $min_dep, 2);
+				foreach ($leg2_candidates as $leg2) {
+					$itineraries[] = array('legs' => array($leg1, $leg2));
+					$found_this_station++;
+					if ($found_this_station >= 3) {
+						break;
+					}
+				}
+			}
+			if (count($itineraries) >= $limit * 3) {
+				break;
+			}
+		}
+
+		return $itineraries;
+	}
+
+	private static function find_train_train_transfers($from_station, $to_station, $after_timestamp, $min_transfer_seconds, $limit, array $origin_cluster_keys, array $dest_cluster_keys) {
+		global $wpdb;
+		$from_station = strtolower(trim((string) $from_station));
+		$to_station = strtolower(trim((string) $to_station));
+
+		$sql = '
+			SELECT DISTINCT s1.station_code
+			FROM ' . self::table('ovtd', 'journey_stops') . ' s_orig
+			INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' s1
+				ON s1.journey_ref = s_orig.journey_ref AND s1.stop_order > s_orig.stop_order
+			INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' s2
+				ON s2.station_code = s1.station_code
+			INNER JOIN ' . self::table('ovtd', 'journey_stops') . ' s_dest
+				ON s_dest.journey_ref = s2.journey_ref AND s_dest.stop_order > s2.stop_order
+			WHERE s_orig.station_code = %s
+				AND s_dest.station_code = %s
+			LIMIT 8
+		';
+		$intermediate_stations = $wpdb->get_col($wpdb->prepare($sql, $from_station, $to_station));
+
+		if (empty($intermediate_stations)) {
+			return array();
+		}
+
+		$itineraries = array();
+		foreach ($intermediate_stations as $st_code) {
+			$st_code = strtolower((string) $st_code);
+			if (isset($origin_cluster_keys['train:' . $st_code]) || isset($dest_cluster_keys['train:' . $st_code])) {
+				continue;
+			}
+
+			$leg1_candidates = self::find_direct_train_legs($from_station, $st_code, $after_timestamp, 4);
+			foreach ($leg1_candidates as $leg1) {
+				$min_dep = self::leg_arrival_timestamp($leg1) + $min_transfer_seconds;
+				$leg2_candidates = self::find_direct_train_legs($st_code, $to_station, $min_dep, 2);
+				foreach ($leg2_candidates as $leg2) {
+					$itineraries[] = array('legs' => array($leg1, $leg2));
+					if (count($itineraries) >= $limit) {
+						break 2;
+					}
+				}
+			}
+		}
+
+		return $itineraries;
+	}
+
+	private static function find_multi_modal_two_transfers(array $from_terminals, array $to_terminals, $after_timestamp, $min_transfer_seconds, $limit, array $transfer_map, array $origin_cluster_keys, array $dest_cluster_keys) {
+		$itineraries = array();
+
+		foreach ($from_terminals as $orig) {
+			$orig_walk = (int) $orig['seconds'];
+
+			if ($orig['node']['mode'] === 'bus') {
+				$st1_list = self::get_train_stations_reachable_by_bus($orig['node']['ref'], $transfer_map);
+				foreach ($st1_list as $st1) {
+					$s1_code = $st1['station_code'];
+					$s1_bus_sp = $st1['bus_stopplace'];
+					$s1_walk = $st1['walk_seconds'];
+
+					if (isset($origin_cluster_keys['train:' . $s1_code])) continue;
+
+					foreach ($to_terminals as $dest) {
+						if ($dest['node']['mode'] === 'train') {
+							$leg1_candidates = self::find_direct_bus_legs($orig['node']['ref'], $s1_bus_sp, $after_timestamp + $orig_walk, 2);
+							foreach ($leg1_candidates as $leg1) {
+								$min_dep = self::leg_arrival_timestamp($leg1) + $s1_walk + $min_transfer_seconds;
+								$tt_actual = self::find_train_train_transfers($s1_code, $dest['node']['ref'], $min_dep, $min_transfer_seconds, 1, $origin_cluster_keys, $dest_cluster_keys);
+								foreach ($tt_actual as $sub) {
+									$itineraries[] = array('legs' => array_merge(array($leg1), $sub['legs']));
+									if (count($itineraries) >= $limit) return $itineraries;
+								}
+							}
+						} elseif ($dest['node']['mode'] === 'bus') {
+							$st2_list = self::get_train_stations_with_direct_bus_to($dest['node']['ref'], $transfer_map);
+							foreach ($st2_list as $st2) {
+								$s2_code = $st2['station_code'];
+								$s2_bus_sp = $st2['bus_stopplace'];
+								$s2_walk = $st2['walk_seconds'];
+
+								if ($s1_code === $s2_code) continue;
+
+								$leg1_candidates = self::find_direct_bus_legs($orig['node']['ref'], $s1_bus_sp, $after_timestamp + $orig_walk, 2);
+								foreach ($leg1_candidates as $leg1) {
+									$min_dep_train = self::leg_arrival_timestamp($leg1) + $s1_walk + $min_transfer_seconds;
+									$train_legs = self::find_direct_train_legs($s1_code, $s2_code, $min_dep_train, 1);
+									foreach ($train_legs as $leg2) {
+										$min_dep_bus2 = self::leg_arrival_timestamp($leg2) + $s2_walk + $min_transfer_seconds;
+										$bus2_legs = self::find_direct_bus_legs($s2_bus_sp, $dest['node']['ref'], $min_dep_bus2, 1);
+										foreach ($bus2_legs as $leg3) {
+											$itineraries[] = array('legs' => array($leg1, $leg2, $leg3));
+											if (count($itineraries) >= $limit) return $itineraries;
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			} elseif ($orig['node']['mode'] === 'train') {
+				foreach ($to_terminals as $dest) {
+					if ($dest['node']['mode'] === 'bus') {
+						$st2_list = self::get_train_stations_with_direct_bus_to($dest['node']['ref'], $transfer_map);
+						foreach ($st2_list as $st2) {
+							$s2_code = $st2['station_code'];
+							$s2_bus_sp = $st2['bus_stopplace'];
+							$s2_walk = $st2['walk_seconds'];
+
+							if ($orig['node']['ref'] === $s2_code) continue;
+
+							$train_transfers = self::find_train_train_transfers($orig['node']['ref'], $s2_code, $after_timestamp + $orig_walk, $min_transfer_seconds, 1, $origin_cluster_keys, $dest_cluster_keys);
+							foreach ($train_transfers as $sub_tt) {
+								$last_train_leg = end($sub_tt['legs']);
+								$min_dep_bus = self::leg_arrival_timestamp($last_train_leg) + $s2_walk + $min_transfer_seconds;
+								$bus_legs = self::find_direct_bus_legs($s2_bus_sp, $dest['node']['ref'], $min_dep_bus, 1);
+								foreach ($bus_legs as $b_leg) {
+									$itineraries[] = array('legs' => array_merge($sub_tt['legs'], array($b_leg)));
+									if (count($itineraries) >= $limit) return $itineraries;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		return $itineraries;
+	}
+	/* =========================================================================
+	   ANTI-BACKTRACKING & LOGICAL ROUTE VALIDATION
+	   ========================================================================= */
+
+	private static function validate_logical_itinerary(array $itinerary, array $origin_cluster_keys, array $dest_cluster_keys, array $transfer_map) {
+		$legs = isset($itinerary['legs']) ? $itinerary['legs'] : array();
+		$num_legs = count($legs);
+
+		if ($num_legs === 0) return false;
+		if ($num_legs === 1) return true;
+
+		$visited_stops = array();
+		$first_leg = $legs[0];
+		$last_leg = end($legs);
+		$direct_dist = null;
+
+		if (isset($first_leg['from_node']['latitude']) && isset($last_leg['to_node']['latitude'])) {
+			$direct_dist = self::coordinate_distance_meters($first_leg['from_node'], $last_leg['to_node']);
+		}
+
+		foreach ($legs as $idx => $leg) {
+			$leg_stops = self::get_leg_visited_stops($leg);
+
+			// Regel 1: Latere ritten mogen NOOIT het herkomstcluster aandoen
+			if ($idx > 0) {
+				foreach ($leg_stops as $st) {
+					if (isset($origin_cluster_keys[$st])) {
+						return false; // Backtracking naar beginhalte gedetecteerd!
+					}
+				}
+			}
+
+			// Regel 1b: Eerdere ritten mogen NOOIT het bestemmingscluster aandoen
+			if ($idx < $num_legs - 1) {
+				foreach ($leg_stops as $st) {
+					if (isset($dest_cluster_keys[$st])) {
+						return false; // Reiziger reed al langs bestemming!
+					}
+				}
+			}
+
+			// Regel 2: Geen overstap op dezelfde lijn in tegengestelde richting
+			if ($idx > 0) {
+				$prev_leg = $legs[$idx - 1];
+				if (self::is_same_line_opposite_direction($prev_leg, $leg)) {
+					return false;
+				}
+			}
+
+			// Regel 3: Geen lussen
+			foreach ($leg_stops as $stop_pos => $st) {
+				if ($idx > 0 && $stop_pos === 0) {
+					continue;
+				}
+				if (isset($visited_stops[$st])) {
+					return false; // Lus gedetecteerd!
+				}
+			}
+
+			// Regel 4: Geen buitensporige geografische omweg via de overstaplocatie
+			if ($idx > 0 && $direct_dist !== null && $direct_dist >= 2000) {
+				$transfer_node = isset($leg['from_node']) ? $leg['from_node'] : null;
+				if ($transfer_node && isset($transfer_node['latitude']) && (float) $transfer_node['latitude'] != 0.0) {
+					$d_orig_tf = self::coordinate_distance_meters($first_leg['from_node'], $transfer_node);
+					$d_tf_dest = self::coordinate_distance_meters($transfer_node, $last_leg['to_node']);
+					if ($d_orig_tf !== null && $d_tf_dest !== null) {
+						$total_via_tf = $d_orig_tf + $d_tf_dest;
+						if ($total_via_tf > max(14000, (int) round($direct_dist * 2.6))) {
+							return false; // Excessieve geografische omweg!
+						}
+					}
+				}
+			}
+
+			foreach ($leg_stops as $st) {
+				$visited_stops[$st] = true;
+			}
+		}
+
+		return true;
+	}
+
+	private static function is_same_line_opposite_direction(array $leg1, array $leg2) {
+		if ($leg1['mode'] !== $leg2['mode']) {
+			return false;
+		}
+
+		if ($leg1['mode'] === 'bus') {
+			$line1 = isset($leg1['line_ref']) ? $leg1['line_ref'] : (isset($leg1['line']) ? $leg1['line'] : '');
+			$line2 = isset($leg2['line_ref']) ? $leg2['line_ref'] : (isset($leg2['line']) ? $leg2['line'] : '');
+			if ($line1 !== '' && $line1 === $line2) {
+				$dir1 = isset($leg1['direction_type']) ? $leg1['direction_type'] : '';
+				$dir2 = isset($leg2['direction_type']) ? $leg2['direction_type'] : '';
+				if ($dir1 !== '' && $dir2 !== '' && $dir1 !== $dir2) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	private static function get_leg_visited_stops(array $leg) {
+		global $wpdb;
+		static $cache = array();
+
+		$key = $leg['mode'] . ':' . $leg['journey_ref'] . ':' . $leg['from_order'] . ':' . $leg['to_order'];
+		if (isset($cache[$key])) {
+			return $cache[$key];
+		}
+
+		$stops = array();
+
+		if ($leg['mode'] === 'bus') {
+			$p_ref = isset($leg['service_journey_pattern_ref']) ? $leg['service_journey_pattern_ref'] : '';
+			$t_ref = isset($leg['time_demand_type_ref']) ? $leg['time_demand_type_ref'] : '';
+			if ($p_ref !== '' && $t_ref !== '') {
+				$sql = '
+					SELECT DISTINCT q.stopplace_code
+					FROM ' . self::table('ovhi', 'stop_offsets') . ' so
+					LEFT JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.scheduled_stop_point_ref = so.scheduled_stop_point_ref
+					LEFT JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ass.quay_code
+					WHERE so.service_journey_pattern_ref = %s
+						AND so.time_demand_type_ref = %s
+						AND so.stop_order >= %d
+						AND so.stop_order <= %d
+					ORDER BY so.stop_order ASC
+				';
+				$res = $wpdb->get_col($wpdb->prepare($sql, $p_ref, $t_ref, (int) $leg['from_order'], (int) $leg['to_order']));
+				if ($res) {
+					foreach ($res as $sp) {
+						if ($sp !== null && $sp !== '') {
+							$stops[] = 'bus:' . $sp;
+						}
+					}
+				}
+			}
+		} elseif ($leg['mode'] === 'train') {
+			$j_ref = (string) $leg['journey_ref'];
+			$sql = '
+				SELECT js.station_code
+				FROM ' . self::table('ovtd', 'journey_stops') . ' js
+				WHERE js.journey_ref = %s
+					AND js.stop_order >= %d
+					AND js.stop_order <= %d
+				ORDER BY js.stop_order ASC
+			';
+			$res = $wpdb->get_col($wpdb->prepare($sql, $j_ref, (int) $leg['from_order'], (int) $leg['to_order']));
+			if ($res) {
+				foreach ($res as $st) {
+					if ($st !== null && $st !== '') {
+						$stops[] = 'train:' . strtolower((string) $st);
+					}
+				}
+			}
+		}
+
+		$cache[$key] = $stops;
+		return $stops;
+	}
+
+	private static function rank_and_limit_itineraries(array $itineraries, $limit) {
+		if (empty($itineraries)) {
+			return array();
+		}
+
+		$itineraries = self::dedupe_itineraries($itineraries);
+
+		$undominated = array();
+		foreach ($itineraries as $i => $cand) {
+			$cand_first = $cand['legs'][0];
+			$cand_last = end($cand['legs']);
+			$cand_dep = self::leg_departure_timestamp($cand_first);
+			$cand_arr = self::leg_arrival_timestamp($cand_last);
+			$cand_transfers = count($cand['legs']) - 1;
+
+			$dominated = false;
+			foreach ($itineraries as $j => $other) {
+				if ($i === $j) continue;
+
+				$other_first = $other['legs'][0];
+				$other_last = end($other['legs']);
+				$other_dep = self::leg_departure_timestamp($other_first);
+				$other_arr = self::leg_arrival_timestamp($other_last);
+				$other_transfers = count($other['legs']) - 1;
+
+				// 1. Zelfde vertrektijd, maar andere optie arriveert eerder of heeft minder overstappen
+				if ($other_dep === $cand_dep && $other_arr <= $cand_arr && $other_transfers <= $cand_transfers) {
+					if ($other_arr < $cand_arr || $other_transfers < $cand_transfers) {
+						$dominated = true;
+						break;
+					}
+				}
+
+				// 2. Andere optie vertrekt iets later (binnen 15 min), maar arriveert sneller/eerder (bijv. sneldienst vs stoptrein)
+				if ($other_dep > $cand_dep && ($other_dep - $cand_dep) <= 900 && $other_arr <= $cand_arr && $other_transfers <= $cand_transfers) {
+					$dominated = true;
+					break;
+				}
+
+				// 3. Excessieve reistijd (meer dan dubbele reistijd vergeleken met een reëel alternatief)
+				$cand_dur = $cand_arr - $cand_dep;
+				$other_dur = $other_arr - $other_dep;
+				if ($cand_dur > 2 * $other_dur && $cand_dur > 3600 && $other_dep <= $cand_dep) {
+					$dominated = true;
+					break;
+				}
+			}
+
+			if (!$dominated) {
+				$undominated[] = $cand;
+			}
+		}
+
+		if (empty($undominated)) {
+			$undominated = $itineraries;
+		}
+
+		usort($undominated, function ($a, $b) {
+			$a_first = $a['legs'][0];
+			$b_first = $b['legs'][0];
+			$a_dep = self::leg_departure_timestamp($a_first);
+			$b_dep = self::leg_departure_timestamp($b_first);
+
+			if ($a_dep !== $b_dep) {
+				return $a_dep <=> $b_dep;
+			}
+
+			$a_last = end($a['legs']);
+			$b_last = end($b['legs']);
+			$a_arr = self::leg_arrival_timestamp($a_last);
+			$b_arr = self::leg_arrival_timestamp($b_last);
+			if ($a_arr !== $b_arr) {
+				return $a_arr <=> $b_arr;
+			}
+
+			$a_transfers = count($a['legs']) - 1;
+			$b_transfers = count($b['legs']) - 1;
+			return $a_transfers <=> $b_transfers;
+		});
+
+		return array_slice($undominated, 0, $limit);
+	}
+
+	private static function dedupe_itineraries(array $itineraries) {
+		$seen = array();
+		$result = array();
+		foreach ($itineraries as $itin) {
+			$sig = self::itinerary_signature($itin['legs']);
+			if (isset($seen[$sig])) {
+				continue;
+			}
+			$seen[$sig] = true;
+			$result[] = $itin;
+		}
+		return $result;
+	}
+
+	private static function itinerary_signature(array $legs) {
+		$parts = array();
+		foreach ($legs as $leg) {
+			$parts[] = implode(
+				':',
+				array(
+					$leg['mode'],
+					$leg['journey_ref'],
+					self::node_key($leg['from_node']),
+					self::node_key($leg['to_node']),
+					self::leg_departure_timestamp($leg),
+					self::leg_arrival_timestamp($leg),
+				)
+			);
+		}
+		return implode('|', $parts);
+	}
+
+	/* =========================================================================
+	   HUB & TRANSFER MAP HELPERS
+	   ========================================================================= */
+
+	private static function get_train_stations_reachable_by_bus($from_stopplace, array $transfer_map) {
+		global $wpdb;
+		static $cache = array();
+		if (isset($cache[$from_stopplace])) {
+			return $cache[$from_stopplace];
+		}
+
+		$auto_map = self::build_auto_transfer_map();
+		$station_bus_map = array();
+
+		foreach ($auto_map as $node_key => $targets) {
+			if (strpos($node_key, 'bus:') === 0) {
+				$sp = substr($node_key, 4);
+				foreach ($targets as $t) {
+					if ($t['node']['mode'] === 'train') {
+						$station_bus_map[$sp][] = array(
+							'station_code' => $t['node']['ref'],
+							'bus_stopplace' => $sp,
+							'walk_seconds' => (int) $t['seconds'],
+						);
+					}
+				}
+			}
+		}
+
+		if (empty($station_bus_map)) {
+			$cache[$from_stopplace] = array();
+			return array();
+		}
+
+		$sp_list = array_keys($station_bus_map);
+		$from_info = self::lookup_stop_refs_and_names(array($from_stopplace));
+		if (empty($from_info['refs'])) {
+			$cache[$from_stopplace] = array();
+			return array();
+		}
+
+		$from_ph = implode(',', array_fill(0, count($from_info['refs']), '%s'));
+		$dest_ph = implode(',', array_fill(0, count($sp_list), '%s'));
+
+		$patterns = $wpdb->get_results($wpdb->prepare('
+			SELECT DISTINCT service_journey_pattern_ref, time_demand_type_ref, stop_order
+			FROM ' . self::table('ovhi', 'stop_offsets') . '
+			WHERE scheduled_stop_point_ref IN (' . $from_ph . ') AND for_boarding = 1
+		', $from_info['refs']), ARRAY_A);
+
+		if (empty($patterns)) {
+			$cache[$from_stopplace] = array();
+			return array();
+		}
+
+		$conditions = array();
+		$params = array();
+		foreach ($patterns as $p) {
+			$conditions[] = '(fd.service_journey_pattern_ref = %s AND fd.time_demand_type_ref = %s AND fd.stop_order > %d)';
+			$params[] = $p['service_journey_pattern_ref'];
+			$params[] = $p['time_demand_type_ref'];
+			$params[] = (int) $p['stop_order'];
+		}
+		$where_cond = '(' . implode(' OR ', $conditions) . ')';
+		$sql = '
+			SELECT DISTINCT q.stopplace_code
+			FROM ' . self::table('ovhi', 'stop_offsets') . ' fd
+			INNER JOIN ' . self::table('ovhi', 'assignments') . ' ad ON ad.scheduled_stop_point_ref = fd.scheduled_stop_point_ref
+			INNER JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ad.quay_code
+			WHERE ' . $where_cond . '
+				AND fd.for_alighting = 1
+				AND q.stopplace_code IN (' . $dest_ph . ')
+		';
+		$params = array_merge($params, $sp_list);
+		$reachable_sps = $wpdb->get_col($wpdb->prepare($sql, $params));
+
+		$results = array();
+		if ($reachable_sps) {
+			foreach ($reachable_sps as $sp) {
+				if (!empty($station_bus_map[$sp])) {
+					$results = array_merge($results, $station_bus_map[$sp]);
+				}
+			}
+		}
+
+		$results = self::sort_station_transfer_candidates($results);
+		$cache[$from_stopplace] = $results;
+		return $results;
+	}
+
+	private static function get_train_stations_with_direct_bus_to($to_stopplace, array $transfer_map) {
+		global $wpdb;
+		static $cache = array();
+		if (isset($cache[$to_stopplace])) {
+			return $cache[$to_stopplace];
+		}
+
+		$auto_map = self::build_auto_transfer_map();
+		$station_bus_map = array();
+
+		foreach ($auto_map as $node_key => $targets) {
+			if (strpos($node_key, 'bus:') === 0) {
+				$sp = substr($node_key, 4);
+				foreach ($targets as $t) {
+					if ($t['node']['mode'] === 'train') {
+						$station_bus_map[$sp][] = array(
+							'station_code' => $t['node']['ref'],
+							'bus_stopplace' => $sp,
+							'walk_seconds' => (int) $t['seconds'],
+						);
+					}
+				}
+			}
+		}
+
+		if (empty($station_bus_map)) {
+			$cache[$to_stopplace] = array();
+			return array();
+		}
+
+		$sp_list = array_keys($station_bus_map);
+		$to_info = self::lookup_stop_refs_and_names(array($to_stopplace));
+		if (empty($to_info['refs'])) {
+			$cache[$to_stopplace] = array();
+			return array();
+		}
+
+		$orig_ph = implode(',', array_fill(0, count($sp_list), '%s'));
+		$to_ph = implode(',', array_fill(0, count($to_info['refs']), '%s'));
+
+		$patterns = $wpdb->get_results($wpdb->prepare('
+			SELECT DISTINCT service_journey_pattern_ref, time_demand_type_ref, stop_order
+			FROM ' . self::table('ovhi', 'stop_offsets') . '
+			WHERE scheduled_stop_point_ref IN (' . $to_ph . ') AND for_alighting = 1
+		', $to_info['refs']), ARRAY_A);
+
+		if (empty($patterns)) {
+			$cache[$to_stopplace] = array();
+			return array();
+		}
+
+		$conditions = array();
+		$params = array();
+		foreach ($patterns as $p) {
+			$conditions[] = '(fo.service_journey_pattern_ref = %s AND fo.time_demand_type_ref = %s AND fo.stop_order < %d)';
+			$params[] = $p['service_journey_pattern_ref'];
+			$params[] = $p['time_demand_type_ref'];
+			$params[] = (int) $p['stop_order'];
+		}
+		$where_cond = '(' . implode(' OR ', $conditions) . ')';
+		$sql = '
+			SELECT DISTINCT q.stopplace_code
+			FROM ' . self::table('ovhi', 'stop_offsets') . ' fo
+			INNER JOIN ' . self::table('ovhi', 'assignments') . ' af ON af.scheduled_stop_point_ref = fo.scheduled_stop_point_ref
+			INNER JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = af.quay_code
+			WHERE ' . $where_cond . '
+				AND fo.for_boarding = 1
+				AND q.stopplace_code IN (' . $orig_ph . ')
+		';
+		$params = array_merge($params, $sp_list);
+		$from_sps = $wpdb->get_col($wpdb->prepare($sql, $params));
+
+		$results = array();
+		if ($from_sps) {
+			foreach ($from_sps as $sp) {
+				if (!empty($station_bus_map[$sp])) {
+					$results = array_merge($results, $station_bus_map[$sp]);
+				}
+			}
+		}
+
+		$results = self::sort_station_transfer_candidates($results);
+		$cache[$to_stopplace] = $results;
+		return $results;
+	}
+
+	private static function sort_station_transfer_candidates(array $candidates) {
+		usort($candidates, function ($a, $b) {
+			if ($a['walk_seconds'] !== $b['walk_seconds']) {
+				return $a['walk_seconds'] <=> $b['walk_seconds'];
+			}
+			if ($a['station_code'] !== $b['station_code']) {
+				return strcmp($a['station_code'], $b['station_code']);
+			}
+			return strcmp($a['bus_stopplace'], $b['bus_stopplace']);
+		});
+		return $candidates;
+	}
+
+	public static function build_auto_transfer_map(?array $nodes = null) {
+		static $memory_cache = null;
+		if (is_array($memory_cache)) {
+			return $memory_cache;
+		}
+
+		$cache_key = 'ovrp_auto_transfer_map_' . self::VERSION . '_' . self::ROUTING_VERSION;
+		$cached = self::cache_get($cache_key);
+		if (is_array($cached)) {
+			$memory_cache = $cached;
+			return $cached;
+		}
+
+		if ($nodes === null) {
+			$nodes = self::get_nodes();
+		}
+
+		$map = array();
+		$bus_nodes = array();
+		$train_nodes = array();
+
+		foreach ($nodes as $node) {
+			if ($node['mode'] === 'bus') {
+				$bus_nodes[] = $node;
+			} elseif ($node['mode'] === 'train') {
+				$train_nodes[] = $node;
+			}
+		}
+
+		// 1. Bus <-> Trein overstappen
+		foreach ($bus_nodes as $bus) {
+			$bus_place = self::normalize_search_text(isset($bus['place']) ? $bus['place'] : '');
+			$bus_name = self::normalize_search_text(isset($bus['name']) ? $bus['name'] : '');
+
+			foreach ($train_nodes as $train) {
+				$dist = self::coordinate_distance_meters($bus, $train);
+				$name_matches = ($bus_place !== '' && $bus_place === self::normalize_search_text(isset($train['place']) ? $train['place'] : '') && self::bus_stop_matches_station($bus_name, $train));
+
+				if ($dist !== null && $dist <= self::MAX_TRANSFER_DISTANCE_METERS) {
+					$walk_sec = max(self::DEFAULT_MIN_TRANSFER_SECONDS, (int) ceil($dist / 1.1));
+				} elseif ($name_matches && ($dist === null || $dist <= self::MAX_NAMED_TRANSFER_DISTANCE_METERS)) {
+					$walk_sec = $dist === null
+						? self::DEFAULT_MIN_TRANSFER_SECONDS
+						: max(self::DEFAULT_MIN_TRANSFER_SECONDS, (int) ceil($dist / 1.1));
+				} else {
+					continue;
+				}
+
+				self::add_transfer($map, $bus, $train, $walk_sec);
+				self::add_transfer($map, $train, $bus, $walk_sec);
+			}
+		}
+
+		// 2. Bus <-> Bus loopoverstappen tussen nabijgelegen haltes (<= 250m, bijv. op stations/knooppunten)
+		$grid = array();
+		foreach ($bus_nodes as $bus) {
+			$lat = isset($bus['latitude']) ? (float) $bus['latitude'] : 0.0;
+			$lon = isset($bus['longitude']) ? (float) $bus['longitude'] : 0.0;
+			if ($lat != 0.0 && $lon != 0.0) {
+				$gx = (int) floor($lat * 200);
+				$gy = (int) floor($lon * 200);
+				$grid[$gx . ':' . $gy][] = $bus;
+			}
+		}
+
+		foreach ($bus_nodes as $bus1) {
+			$lat1 = isset($bus1['latitude']) ? (float) $bus1['latitude'] : 0.0;
+			$lon1 = isset($bus1['longitude']) ? (float) $bus1['longitude'] : 0.0;
+			if ($lat1 == 0.0 || $lon1 == 0.0) continue;
+
+			$gx = (int) floor($lat1 * 200);
+			$gy = (int) floor($lon1 * 200);
+
+			for ($dx = -1; $dx <= 1; $dx++) {
+				for ($dy = -1; $dy <= 1; $dy++) {
+					$cell = ($gx + $dx) . ':' . ($gy + $dy);
+					if (empty($grid[$cell])) continue;
+
+					foreach ($grid[$cell] as $bus2) {
+						if ($bus1['ref'] >= $bus2['ref']) continue;
+						$d = self::coordinate_distance_meters($bus1, $bus2);
+						if ($d !== null && $d <= 250) {
+							$walk_sec = max(120, (int) ceil($d / 1.1));
+							self::add_transfer($map, $bus1, $bus2, $walk_sec);
+							self::add_transfer($map, $bus2, $bus1, $walk_sec);
+						}
+					}
+				}
+			}
+		}
+
+		$memory_cache = $map;
+		self::cache_set($cache_key, $map, 12 * HOUR_IN_SECONDS);
+		return $map;
+	}
+
+	private static function bus_stop_matches_station($bus_name_key, array $station) {
+		$st_name_key = self::normalize_search_text(isset($station['name']) ? $station['name'] : '');
+		$place_key = self::normalize_search_text(isset($station['place']) ? $station['place'] : '');
+		if ($st_name_key === '' || $place_key === '') {
+			return false;
+		}
+
+		$aliases = array(
+			$st_name_key,
+			'station ' . $st_name_key,
+			$st_name_key . ' station',
+			'station',
+			'hoofdstation',
+			'centraal station',
+			$place_key . ' station',
+			'station ' . $place_key,
+		);
+
+		foreach ($aliases as $alias) {
+			if (self::normalized_phrase_matches($bus_name_key, $alias)) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	private static function normalized_phrase_matches($haystack, $needle) {
+		$haystack = ' ' . self::normalize_search_text($haystack) . ' ';
+		$needle = ' ' . self::normalize_search_text($needle) . ' ';
+		return trim($needle) !== '' && strpos($haystack, $needle) !== false;
+	}
+
+	private static function add_transfer(array &$map, array $from, array $to, $seconds) {
+		$k = self::node_key($from);
+		if (!isset($map[$k])) {
+			$map[$k] = array();
+		}
+		$target_k = self::node_key($to);
+		foreach ($map[$k] as $idx => $existing) {
+			if (self::node_key($existing['node']) === $target_k) {
+				if ($seconds < $existing['seconds']) {
+					$map[$k][$idx]['seconds'] = $seconds;
+				}
+				return;
+			}
+		}
+		$map[$k][] = array('node' => $to, 'seconds' => (int) $seconds);
+	}
+
+	private static function merge_transfer_maps(array $primary, array $secondary) {
+		$res = $primary;
+		foreach ($secondary as $k => $entries) {
+			if (!isset($res[$k])) {
+				$res[$k] = array();
+			}
+			foreach ($entries as $entry) {
+				self::add_transfer($res, self::parse_node_shorthand($k), $entry['node'], $entry['seconds']);
+			}
+		}
+		return $res;
+	}
+
+	private static function parse_transfer_map($value) {
+		$value = trim((string) $value);
+		if ($value === '') return array();
+		$map = array();
+		foreach (explode(';', $value) as $part) {
+			$part = trim($part);
+			if ($part === '') continue;
+			$tokens = array_map('trim', explode(',', $part));
+			if (count($tokens) < 3) continue;
+			$from = self::parse_node_shorthand($tokens[0]);
+			$to = self::parse_node_shorthand($tokens[1]);
+			$sec = (int) $tokens[2];
+			if (!$from || !$to || $sec <= 0) continue;
+			self::add_transfer($map, $from, $to, $sec);
+			self::add_transfer($map, $to, $from, $sec);
+		}
+		return $map;
+	}
+
+	private static function parse_node_shorthand($value) {
+		return self::parse_node_value($value);
+	}
+
+	private static function transfer_nodes(array $node, array $transfer_map) {
+		$nodes = array(array('node' => $node, 'seconds' => 0));
+		$k = self::node_key($node);
+		if (!empty($transfer_map[$k])) {
+			foreach ($transfer_map[$k] as $t) {
+				$nodes[] = $t;
+			}
+		}
+		return $nodes;
+	}
+
+	private static function terminal_nodes(array $node, array $transfer_map) {
+		$nodes = array();
+		foreach (self::transfer_nodes($node, $transfer_map) as $t) {
+			$k = self::node_key($t['node']);
+			if (!isset($nodes[$k])) {
+				$nodes[$k] = $t;
+			}
+		}
+		return array_values($nodes);
+	}
+	/* =========================================================================
+	   REALTIME, NOTICES & DUPLICATE FILTERING
+	   ========================================================================= */
+
+	private static function leg_departure_timestamp(array $leg) {
+		return isset($leg['effective_departure_timestamp']) ? (int) $leg['effective_departure_timestamp'] : (int) $leg['departure_timestamp'];
+	}
+
+	private static function leg_arrival_timestamp(array $leg) {
+		return isset($leg['effective_arrival_timestamp']) ? (int) $leg['effective_arrival_timestamp'] : (int) $leg['arrival_timestamp'];
+	}
+
+	private static function sort_and_limit_legs(array $legs, $limit, $after_timestamp = null) {
+		$legs = self::dedupe_legs($legs);
+		$legs = self::attach_realtime_to_legs($legs);
+		$legs = self::filter_cancelled_legs($legs);
+		if ($after_timestamp !== null) {
+			$legs = array_values(array_filter($legs, function ($leg) use ($after_timestamp) {
+				return self::leg_departure_timestamp($leg) >= (int) $after_timestamp;
+			}));
+		}
+
+		usort($legs, function ($a, $b) {
+			$a_dep = self::leg_departure_timestamp($a);
+			$b_dep = self::leg_departure_timestamp($b);
+			if ($a_dep === $b_dep) {
+				return self::leg_arrival_timestamp($a) <=> self::leg_arrival_timestamp($b);
+			}
+			return $a_dep <=> $b_dep;
+		});
+
+		return array_slice($legs, 0, $limit);
+	}
+
+	private static function dedupe_legs(array $legs) {
+		$seen = array();
+		$res = array();
+		foreach ($legs as $leg) {
+			$k = implode(':', array($leg['mode'], (string) $leg['journey_ref'], self::node_key($leg['from_node']), self::node_key($leg['to_node']), $leg['departure_timestamp']));
+			if (isset($seen[$k])) continue;
+			$seen[$k] = true;
+			$res[] = $leg;
+		}
+		return $res;
+	}
+
+	private static function filter_duplicate_legs(array $legs) {
+		if (count($legs) <= 1) return $legs;
+
+		$grouped = array();
+		foreach ($legs as $leg) {
+			$k = implode(':', array($leg['mode'], isset($leg['line']) ? $leg['line'] : '', self::node_key($leg['from_node']), self::node_key($leg['to_node']), $leg['departure_timestamp']));
+			if (!isset($grouped[$k])) {
+				$grouped[$k] = array();
+			}
+			$grouped[$k][] = $leg;
+		}
+
+		$result = array();
+		foreach ($grouped as $group) {
+			if (count($group) === 1) {
+				$result[] = $group[0];
+				continue;
+			}
+			usort($group, function ($a, $b) {
+				$a_from = isset($a['from_date']) ? (string) $a['from_date'] : '';
+				$b_from = isset($b['from_date']) ? (string) $b['from_date'] : '';
+				return strcmp($b_from, $a_from);
+			});
+			$result[] = $group[0];
+		}
+
+		return $result;
+	}
+
+	private static function attach_realtime_to_legs(array $legs) {
+		if (empty($legs) || !self::table_exists('ovhi', 'realtime_delays')) {
+			return $legs;
+		}
+
+		$journey_refs = array();
+		foreach ($legs as $leg) {
+			$journey_refs[] = (string) $leg['journey_ref'];
+		}
+		$delay_map = self::get_realtime_delay_map_for_leg_batch($journey_refs, $legs);
+
+		foreach ($legs as $idx => $leg) {
+			$from_k = $leg['mode'] . ':' . $leg['journey_ref'] . ':' . $leg['from_node']['ref'];
+			$to_k = $leg['mode'] . ':' . $leg['journey_ref'] . ':' . $leg['to_node']['ref'];
+
+			$from_delay = isset($delay_map[$from_k]) ? $delay_map[$from_k] : array('delay_seconds' => 0, 'is_cancelled' => false, 'has_realtime' => false);
+			$to_delay = isset($delay_map[$to_k]) ? $delay_map[$to_k] : array('delay_seconds' => 0, 'is_cancelled' => false, 'has_realtime' => false);
+			$available_delays = array();
+			if (!empty($from_delay['has_realtime'])) {
+				$available_delays[] = (int) $from_delay['delay_seconds'];
+			}
+			if (!empty($to_delay['has_realtime'])) {
+				$available_delays[] = (int) $to_delay['delay_seconds'];
+			}
+			$delay_seconds = !empty($available_delays)
+				? max($available_delays)
+				: (isset($leg['realtime_delay_seconds']) ? (int) $leg['realtime_delay_seconds'] : (isset($leg['delay_seconds']) ? (int) $leg['delay_seconds'] : 0));
+			$is_cancelled = !empty($from_delay['is_cancelled'])
+				|| !empty($to_delay['is_cancelled'])
+				|| !empty($leg['realtime_is_cancelled'])
+				|| !empty($leg['is_cancelled']);
+
+			$legs[$idx]['realtime_delay_seconds'] = $delay_seconds;
+			$legs[$idx]['realtime_is_cancelled'] = $is_cancelled;
+			$legs[$idx]['effective_departure_timestamp'] = (int) $leg['departure_timestamp'] + $delay_seconds;
+			$legs[$idx]['effective_arrival_timestamp'] = (int) $leg['arrival_timestamp'] + $delay_seconds;
+		}
+
+		return $legs;
+	}
+
+	private static function filter_cancelled_legs(array $legs) {
+		$res = array();
+		foreach ($legs as $leg) {
+			if (!empty($leg['realtime_is_cancelled'])) {
+				continue;
+			}
+			$res[] = $leg;
+		}
+		return $res;
+	}
+
+	private static function get_realtime_delay_map_for_leg_batch(array $journey_refs, array $legs) {
+		$journey_refs = array_values(array_unique(array_filter(array_map('strval', $journey_refs))));
+		if (empty($journey_refs)) {
+			return array();
+		}
+
+		if (class_exists('OV_Halte_Importer') && is_callable(array('OV_Halte_Importer', 'maybe_sync_remote_realtime_delays')) && is_callable(array('OV_Halte_Importer', 'get_realtime_delay_map'))) {
+			$stop_codes = array();
+			foreach ($legs as $leg) {
+				if (!empty($leg['from_node']['ref'])) $stop_codes[] = (string) $leg['from_node']['ref'];
+				if (!empty($leg['to_node']['ref'])) $stop_codes[] = (string) $leg['to_node']['ref'];
+			}
+			$stop_codes = array_values(array_unique(array_filter(array_map('trim', $stop_codes))));
+			OV_Halte_Importer::maybe_sync_remote_realtime_delays();
+			$rt_map = OV_Halte_Importer::get_realtime_delay_map($journey_refs, $stop_codes);
+			$final = array();
+			foreach ($legs as $leg) {
+				$ref = (string) $leg['journey_ref'];
+				$from_sp = (string) $leg['from_node']['ref'];
+				$to_sp = (string) $leg['to_node']['ref'];
+				$from_key = $ref . '|' . $from_sp;
+				$to_key = $ref . '|' . $to_sp;
+				$final[$leg['mode'] . ':' . $ref . ':' . $from_sp] = isset($rt_map[$from_key])
+					? array_merge($rt_map[$from_key], array('has_realtime' => true))
+					: array('delay_seconds' => 0, 'is_cancelled' => false, 'has_realtime' => false);
+				$final[$leg['mode'] . ':' . $ref . ':' . $to_sp] = isset($rt_map[$to_key])
+					? array_merge($rt_map[$to_key], array('has_realtime' => true))
+					: array('delay_seconds' => 0, 'is_cancelled' => false, 'has_realtime' => false);
+			}
+			return $final;
+		}
+
+		global $wpdb;
+		$table = $wpdb->prefix . 'ovhi_realtime_delays';
+		$ph = implode(',', array_fill(0, count($journey_refs), '%s'));
+		$rows = $wpdb->get_results($wpdb->prepare('SELECT journey_ref, stop_code, delay_seconds, is_cancelled FROM ' . $table . ' WHERE journey_ref IN (' . $ph . ')', $journey_refs), ARRAY_A);
+
+		$map = array();
+		if ($rows) {
+			foreach ($rows as $r) {
+				$map[$r['journey_ref'] . '|' . $r['stop_code']] = array(
+					'delay_seconds' => (int) $r['delay_seconds'],
+					'is_cancelled' => !empty($r['is_cancelled']),
+					'has_realtime' => true,
+				);
+			}
+		}
+
+		$final = array();
+		foreach ($legs as $leg) {
+			$ref = (string) $leg['journey_ref'];
+			$from_sp = (string) $leg['from_node']['ref'];
+			$to_sp = (string) $leg['to_node']['ref'];
+			$final[$leg['mode'] . ':' . $ref . ':' . $from_sp] = isset($map[$ref . '|' . $from_sp]) ? $map[$ref . '|' . $from_sp] : array('delay_seconds' => 0, 'is_cancelled' => false, 'has_realtime' => false);
+			$final[$leg['mode'] . ':' . $ref . ':' . $to_sp] = isset($map[$ref . '|' . $to_sp]) ? $map[$ref . '|' . $to_sp] : array('delay_seconds' => 0, 'is_cancelled' => false, 'has_realtime' => false);
+		}
+		return $final;
+	}
+
+	private static function add_notices_to_legs(array $legs) {
+		if (empty($legs) || !self::table_exists('ovhi', 'notices') || !self::table_exists('ovhi', 'notice_assignments')) {
+			foreach ($legs as $idx => $leg) {
+				$legs[$idx]['notice'] = '';
+			}
+			return $legs;
+		}
+
+		$bus_refs = array();
+		foreach ($legs as $leg) {
+			if ($leg['mode'] === 'bus') {
+				$bus_refs[] = (string) $leg['journey_ref'];
+			}
+		}
+
+		foreach ($legs as $idx => $leg) {
+			$legs[$idx]['notice'] = '';
+		}
+
+		if (empty($bus_refs)) {
+			return $legs;
+		}
+
+		global $wpdb;
+		$bus_refs = array_values(array_unique($bus_refs));
+		$ph = implode(',', array_fill(0, count($bus_refs), '%s'));
+
+		$sql = '
+			SELECT na.noticed_object_ref AS journey_ref, GROUP_CONCAT(n.notice_text ORDER BY n.notice_id SEPARATOR " / ") AS footnote
+			FROM ' . self::table('ovhi', 'notice_assignments') . ' na
+			INNER JOIN ' . self::table('ovhi', 'notices') . ' n ON n.notice_id = na.notice_ref
+			WHERE na.noticed_object_ref IN (' . $ph . ') AND na.name_of_ref_class = "ServiceJourney"
+			GROUP BY na.noticed_object_ref
+		';
+		$rows = $wpdb->get_results($wpdb->prepare($sql, $bus_refs), ARRAY_A);
+		$notes_map = array();
+		if ($rows) {
+			foreach ($rows as $r) {
+				$notes_map[$r['journey_ref']] = $r['footnote'];
+			}
+		}
+
+		foreach ($legs as $idx => $leg) {
+			if ($leg['mode'] === 'bus' && isset($notes_map[$leg['journey_ref']])) {
+				$legs[$idx]['notice'] = $notes_map[$leg['journey_ref']];
+			}
+		}
+
+		return $legs;
+	}
+
+	private static function availability_matches_date(array $availability, $service_date) {
+		$from_date = isset($availability['from_date']) ? (string) $availability['from_date'] : '';
+		$to_date = isset($availability['to_date']) ? (string) $availability['to_date'] : '';
+		$bits = isset($availability['valid_day_bits']) ? (string) $availability['valid_day_bits'] : '';
+		if ($from_date === '' || $to_date === '' || $service_date < $from_date || $service_date > $to_date) {
+			return false;
+		}
+		if ($bits === '') return true;
+		$start = new DateTimeImmutable($from_date . ' 00:00:00');
+		$date = new DateTimeImmutable($service_date . ' 00:00:00');
+		$index = (int) $start->diff($date)->format('%a');
+		return $index >= 0 && $index < strlen($bits) && $bits[$index] === '1';
+	}
+
+	private static function footnote_matches_date(array $footnote, $service_date, $dataset_from) {
+		$bits = isset($footnote['run_bits']) ? (string) $footnote['run_bits'] : '';
+		if ($bits === '') return true;
+		$start = new DateTimeImmutable($dataset_from . ' 00:00:00');
+		$date = new DateTimeImmutable($service_date . ' 00:00:00');
+		$index = (int) $start->diff($date)->format('%a');
+		return $index >= 0 && $index < strlen($bits) && $bits[$index] === '1';
+	}
+
+	public static function train_dataset_from() {
+		$info = get_option('ovtd_import_info', array());
+		$validity = is_array($info) && isset($info['validity']) ? (string) $info['validity'] : '';
+		if (preg_match('/(\d{4}-\d{2}-\d{2})/', $validity, $matches)) {
+			return $matches[1];
+		}
+		return gmdate('Y-m-d');
+	}
+
+	private static function candidate_service_dates($after_timestamp) {
+		$tz = new DateTimeZone('Europe/Amsterdam');
+		$dt = (new DateTimeImmutable('@' . (int) $after_timestamp))->setTimezone($tz);
+		$dates = array();
+		if ((int) $dt->format('H') < 4) {
+			$dates[] = $dt->modify('-1 day')->format('Y-m-d');
+		}
+		$dates[] = $dt->format('Y-m-d');
+		$dates[] = $dt->modify('+1 day')->format('Y-m-d');
+		return array_values(array_unique($dates));
+	}
+
+	private static function seconds_from_service_midnight($service_date, $timestamp) {
+		$tz = new DateTimeZone('Europe/Amsterdam');
+		$service_start = (new DateTimeImmutable($service_date . ' 00:00:00', $tz))->getTimestamp();
+		return (int) $timestamp - $service_start;
+	}
+
+	private static function timestamp_from_service_seconds($service_date, $seconds) {
+		$tz = new DateTimeZone('Europe/Amsterdam');
+		$service_start = (new DateTimeImmutable($service_date . ' 00:00:00', $tz))->getTimestamp();
+		return $service_start + (int) $seconds;
+	}
+
+	private static function parse_when_timestamp($value) {
+		$value = trim((string) $value);
+		if ($value === '') return time();
+		$tz = new DateTimeZone('Europe/Amsterdam');
+		$parsed = DateTimeImmutable::createFromFormat('Y-m-d\TH:i', $value, $tz);
+		if (!$parsed) {
+			$parsed = DateTimeImmutable::createFromFormat('Y-m-d H:i', $value, $tz);
+		}
+		if (!$parsed) {
+			$ts = strtotime($value);
+			return $ts !== false ? $ts : time();
+		}
+		return $parsed->getTimestamp();
+	}
+
+	private static function default_when_value() {
+		return wp_date('Y-m-d\TH:i', time());
+	}
+	/* =========================================================================
+	   DETAILS MODAL & INTERMEDIATE STOPS
+	   ========================================================================= */
+
+	public static function ajax_route_details() {
+		check_ajax_referer('ovrp_route_details', 'nonce');
+		$encoded = isset($_POST['itinerary']) ? sanitize_text_field(wp_unslash($_POST['itinerary'])) : '';
+		$json = base64_decode($encoded, true);
+		$payload = $json !== false ? json_decode($json, true) : null;
+
+		if (!is_array($payload) || empty($payload) || count($payload) > 6) {
+			wp_send_json_error(array('message' => 'Ongeldig reisdetail.'));
+		}
+
+		$itinerary = array('legs' => array());
+		foreach ($payload as $item) {
+			if (!is_array($item) || !in_array(isset($item['mode']) ? $item['mode'] : '', array('bus', 'train'), true)) {
+				wp_send_json_error(array('message' => 'Ongeldig reisdeel.'));
+			}
+			$mode = $item['mode'];
+			$from_node = isset($item['from']) ? self::parse_node_value(sanitize_text_field($item['from'])) : null;
+			$to_node = isset($item['to']) ? self::parse_node_value(sanitize_text_field($item['to'])) : null;
+			$journey_ref = isset($item['journey_ref']) ? sanitize_text_field($item['journey_ref']) : '';
+			$from_order = isset($item['from_order']) ? absint($item['from_order']) : -1;
+			$to_order = isset($item['to_order']) ? absint($item['to_order']) : -1;
+
+			if (!$from_node || !$to_node || $from_node['mode'] !== $mode || $to_node['mode'] !== $mode || $journey_ref === '' || $to_order <= $from_order) {
+				wp_send_json_error(array('message' => 'Ongeldig reisdeel.'));
+			}
+
+			$from_node = self::lookup_node($from_node) ?: $from_node;
+			$to_node = self::lookup_node($to_node) ?: $to_node;
+
+			$leg = array(
+				'mode' => $mode,
+				'service_mode' => isset($item['service_mode']) ? sanitize_key($item['service_mode']) : 'bus',
+				'journey_ref' => $journey_ref,
+				'from_node' => $from_node,
+				'to_node' => $to_node,
+				'from_order' => $from_order,
+				'to_order' => $to_order,
+				'line' => isset($item['line']) ? sanitize_text_field($item['line']) : '',
+				'base_departure_seconds' => isset($item['base_departure_seconds']) ? (int) $item['base_departure_seconds'] : 0,
+				'departure_timestamp' => isset($item['departure_timestamp']) ? (int) $item['departure_timestamp'] : 0,
+				'arrival_timestamp' => isset($item['arrival_timestamp']) ? (int) $item['arrival_timestamp'] : 0,
+				'attributes' => isset($item['attributes']) ? sanitize_text_field($item['attributes']) : '',
+				'notice' => isset($item['notice']) ? sanitize_text_field($item['notice']) : '',
+			);
+			if ($mode === 'bus') {
+				$leg['service_journey_pattern_ref'] = isset($item['pattern_ref']) ? sanitize_text_field($item['pattern_ref']) : '';
+				$leg['time_demand_type_ref'] = isset($item['time_ref']) ? sanitize_text_field($item['time_ref']) : '';
+			}
+			$itinerary['legs'][] = $leg;
+		}
+
+		wp_send_json_success(array('html' => self::render_itinerary_detail_content($itinerary, array())));
 	}
 
 	private static function get_leg_detail_rows(array $leg) {
@@ -1896,56 +2287,50 @@ if ($has_train && $has_bus) {
 
 	private static function get_bus_leg_detail_rows(array $leg) {
 		global $wpdb;
+		$sql = '
+			SELECT so.offset_seconds, s.stop_name, q.quay_name, q.stopplace_code, sp.stopplace_name
+			FROM ' . self::table('ovhi', 'stop_offsets') . ' so
+			INNER JOIN ' . self::table('ovhi', 'scheduled_stops') . ' s ON s.scheduled_stop_point_ref = so.scheduled_stop_point_ref
+			LEFT JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.scheduled_stop_point_ref = so.scheduled_stop_point_ref
+			LEFT JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ass.quay_code
+			LEFT JOIN ' . self::table('ovhi', 'stopplaces') . ' sp ON sp.stopplace_code = q.stopplace_code
+			WHERE so.service_journey_pattern_ref = %s
+				AND so.time_demand_type_ref = %s
+				AND so.stop_order >= %d
+				AND so.stop_order <= %d
+			ORDER BY so.stop_order ASC, so.offset_seconds ASC
+		';
 		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				'
-				SELECT so.offset_seconds, s.stop_name, q.quay_name, q.stopplace_code,
-					sp.stopplace_name
-				FROM ' . self::table('ovhi', 'stop_offsets') . ' so
-				INNER JOIN ' . self::table('ovhi', 'scheduled_stops') . ' s ON s.scheduled_stop_point_ref = so.scheduled_stop_point_ref
-				LEFT JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.scheduled_stop_point_ref = so.scheduled_stop_point_ref
-				LEFT JOIN ' . self::table('ovhi', 'quays') . ' q ON q.quay_code = ass.quay_code
-				LEFT JOIN ' . self::table('ovhi', 'stopplaces') . ' sp ON sp.stopplace_code = q.stopplace_code
-				WHERE so.service_journey_pattern_ref = %s
-					AND so.time_demand_type_ref = %s
-					AND so.stop_order >= %d
-					AND so.stop_order <= %d
-				ORDER BY so.stop_order ASC, so.offset_seconds ASC
-				',
-				$leg['service_journey_pattern_ref'],
-				$leg['time_demand_type_ref'],
-				(int) $leg['from_order'],
-				(int) $leg['to_order']
-			),
+			$wpdb->prepare($sql, $leg['service_journey_pattern_ref'], $leg['time_demand_type_ref'], (int) $leg['from_order'], (int) $leg['to_order']),
 			ARRAY_A
 		);
 
-		$quay_names_by_stopplace = array();
-		foreach ($rows as $row) {
-			$stopplace_code = isset($row['stopplace_code']) ? (string) $row['stopplace_code'] : '';
-			$quay_name = isset($row['quay_name']) ? trim((string) $row['quay_name']) : '';
-			if ($stopplace_code === '' || $quay_name === '') {
-				continue;
+		if (!$rows) return array();
+
+		$quay_counts = array();
+		foreach ($rows as $r) {
+			$sp = isset($r['stopplace_code']) ? (string) $r['stopplace_code'] : '';
+			$qn = isset($r['quay_name']) ? trim((string) $r['quay_name']) : '';
+			if ($sp !== '' && $qn !== '') {
+				if (!isset($quay_counts[$sp])) $quay_counts[$sp] = array();
+				$quay_counts[$sp][$qn] = true;
 			}
-			if (!isset($quay_names_by_stopplace[$stopplace_code])) {
-				$quay_names_by_stopplace[$stopplace_code] = array();
-			}
-			$quay_names_by_stopplace[$stopplace_code][$quay_name] = true;
 		}
 
 		$detail_rows = array();
-		foreach ($rows as $row) {
-			$platform = trim((string) $row['quay_name']);
-			$stopplace_code = isset($row['stopplace_code']) ? (string) $row['stopplace_code'] : '';
-			$show_platform = $platform !== ''
-				&& $stopplace_code !== ''
-				&& isset($quay_names_by_stopplace[$stopplace_code])
-				&& count($quay_names_by_stopplace[$stopplace_code]) > 1;
+		foreach ($rows as $r) {
+			$sp = isset($r['stopplace_code']) ? (string) $r['stopplace_code'] : '';
+			$platform = trim((string) $r['quay_name']);
+			$show_plat = $platform !== '' && isset($quay_counts[$sp]) && count($quay_counts[$sp]) > 1;
+
+			$name = trim((string) $r['stopplace_name']);
+			if ($name === '') $name = trim((string) $r['stop_name']);
+			if ($name === '') $name = 'Halte';
+
 			$detail_rows[] = array(
-				// Prefer the public CHB stopplace name; fall back to the NeTEx scheduled stop name
-				'name' => (trim((string) $row['stopplace_name']) !== '' ? trim((string) $row['stopplace_name']) : (trim((string) $row['stop_name']) !== '' ? trim((string) $row['stop_name']) : 'Halte')),
-				'platform' => $show_platform ? 'perron ' . $platform : '',
-				'time' => self::format_service_seconds((int) $leg['base_departure_seconds'] + (int) $row['offset_seconds']),
+				'name' => $name,
+				'platform' => $show_plat ? 'perron ' . $platform : '',
+				'time' => self::format_service_seconds((int) $leg['base_departure_seconds'] + (int) $r['offset_seconds']),
 			);
 		}
 		return $detail_rows;
@@ -1953,610 +2338,80 @@ if ($has_train && $has_bus) {
 
 	private static function get_train_leg_detail_rows(array $leg) {
 		global $wpdb;
+		$sql = '
+			SELECT js.arrival_seconds, js.departure_seconds, s.station_name
+			FROM ' . self::table('ovtd', 'journey_stops') . ' js
+			LEFT JOIN ' . self::table('ovtd', 'stations') . ' s ON s.station_code = js.station_code
+			WHERE js.journey_ref = %s
+				AND js.stop_order >= %d
+				AND js.stop_order <= %d
+			ORDER BY js.stop_order ASC
+		';
 		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				'
-				SELECT js.arrival_seconds, js.departure_seconds, s.station_name
-				FROM ' . self::table('ovtd', 'journey_stops') . ' js
-				LEFT JOIN ' . self::table('ovtd', 'stations') . ' s ON s.station_code = js.station_code
-				WHERE js.journey_ref = %s
-					AND js.stop_order >= %d
-					AND js.stop_order <= %d
-				ORDER BY js.stop_order ASC
-				',
-				$leg['journey_ref'],
-				(int) $leg['from_order'],
-				(int) $leg['to_order']
-			),
+			$wpdb->prepare($sql, $leg['journey_ref'], (int) $leg['from_order'], (int) $leg['to_order']),
 			ARRAY_A
 		);
 
+		if (!$rows) return array();
+
 		$detail_rows = array();
-		foreach ($rows as $row) {
-			$seconds = (int) $row['departure_seconds'];
-			if ($seconds < 0) {
-				$seconds = (int) $row['arrival_seconds'];
-			}
+		foreach ($rows as $r) {
+			$sec = (int) $r['departure_seconds'];
+			if ($sec < 0) $sec = (int) $r['arrival_seconds'];
 			$detail_rows[] = array(
-				'name' => trim((string) $row['station_name']) !== '' ? (string) $row['station_name'] : 'Station',
+				'name' => trim((string) $r['station_name']) !== '' ? (string) $r['station_name'] : 'Station',
 				'platform' => '',
-				'time' => $seconds >= 0 ? self::format_service_seconds($seconds) : '',
+				'time' => $sec >= 0 ? self::format_service_seconds($sec) : '',
 			);
 		}
 		return $detail_rows;
 	}
 
-	private static function transfer_nodes(array $node, array $transfer_map) {
-		$nodes = array(array('node' => $node, 'seconds' => 0));
-		$key = self::node_key($node);
-		if (!empty($transfer_map[$key])) {
-			foreach ($transfer_map[$key] as $transfer) {
-				$nodes[] = $transfer;
-			}
-		}
-		return $nodes;
-	}
-
-	private static function terminal_nodes(array $node, array $transfer_map) {
-		$nodes = array();
-		foreach (self::transfer_nodes($node, $transfer_map) as $transfer) {
-			$transfer['seconds'] = 0;
-			$key = self::node_key($transfer['node']);
-			if (!isset($nodes[$key])) {
-				$nodes[$key] = $transfer;
-			}
-		}
-		return array_values($nodes);
-	}
-
-	private static function build_auto_transfer_map(array $nodes = null) {
-		static $memory_cache = null;
-		if (is_array($memory_cache)) {
-			return $memory_cache;
-		}
-
-		$cache_key = 'ovrp_auto_transfer_map_' . self::VERSION;
-		$cached = get_transient($cache_key);
-		if (is_array($cached)) {
-			$memory_cache = $cached;
-			return $cached;
-		}
-
-		if ($nodes === null) {
-			$nodes = self::get_nodes();
-		}
-
-		$map = array();
-		$bus_nodes = array();
-		$train_nodes_by_place = array();
-
-		foreach ($nodes as $node) {
-			if ($node['mode'] === 'bus') {
-				$bus_nodes[] = $node;
-			} elseif ($node['mode'] === 'train') {
-				$place_key = self::normalize_search_text(isset($node['place']) ? $node['place'] : '');
-				if ($place_key !== '') {
-					if (!isset($train_nodes_by_place[$place_key])) {
-						$train_nodes_by_place[$place_key] = array();
-					}
-					$train_nodes_by_place[$place_key][] = $node;
-				}
-			}
-		}
-
-		foreach ($bus_nodes as $bus) {
-			$bus_place_key = self::normalize_search_text(isset($bus['place']) ? $bus['place'] : '');
-			$bus_name_key = self::normalize_search_text(isset($bus['name']) ? $bus['name'] : '');
-			if ($bus_place_key === '' || $bus_name_key === '') {
-				continue;
-			}
-			if (empty($train_nodes_by_place[$bus_place_key])) {
-				continue;
-			}
-
-			foreach ($train_nodes_by_place[$bus_place_key] as $train) {
-				if (!self::bus_stop_matches_station($bus_name_key, $train)) {
-					continue;
-				}
-				self::add_transfer($map, $bus, $train, self::DEFAULT_MIN_TRANSFER_SECONDS);
-				self::add_transfer($map, $train, $bus, self::DEFAULT_MIN_TRANSFER_SECONDS);
-			}
-		}
-
-		$memory_cache = $map;
-		set_transient($cache_key, $map, 6 * HOUR_IN_SECONDS);
-		return $map;
-	}
-
-	private static function bus_stop_matches_station($bus_name_key, array $station) {
-		$station_name_key = self::normalize_search_text(isset($station['name']) ? $station['name'] : '');
-		$place_key = self::normalize_search_text(isset($station['place']) ? $station['place'] : '');
-		if ($station_name_key === '' || $place_key === '') {
-			return false;
-		}
-
-		$suffix_key = '';
-		if ($station_name_key === $place_key) {
-			$suffix_key = '';
-		} elseif (strpos($station_name_key, $place_key . ' ') === 0) {
-			$suffix_key = trim(substr($station_name_key, strlen($place_key)));
-		}
-
-		$aliases = array(
-			$station_name_key,
-			'station ' . $station_name_key,
-			$station_name_key . ' station',
-		);
-
-		if ($suffix_key === '') {
-			$exact_aliases = array_merge(
-				$aliases,
-				array(
-					'station',
-					'hoofdstation',
-					'hoofd station',
-					'centraal station',
-					'station centraal',
-					'cs',
-					$place_key . ' station',
-					'station ' . $place_key,
-				)
-			);
-			if (in_array($bus_name_key, array_unique(array_filter($exact_aliases)), true)) {
-				return true;
-			}
-			foreach (array('hoofdstation', 'hoofd station', 'centraal station', 'station centraal') as $alias) {
-				if (self::normalized_phrase_matches($bus_name_key, $alias)) {
-					return true;
-				}
-			}
-			return false;
-		} else {
-			$aliases = array_merge(
-				$aliases,
-				array(
-					$suffix_key,
-					'station ' . $suffix_key,
-					$suffix_key . ' station',
-				)
-			);
-		}
-
-		foreach (array_unique(array_filter($aliases)) as $alias) {
-			if (self::normalized_phrase_matches($bus_name_key, $alias)) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	private static function normalized_phrase_matches($haystack, $needle) {
-		$haystack = ' ' . self::normalize_search_text($haystack) . ' ';
-		$needle = ' ' . self::normalize_search_text($needle) . ' ';
-		if (trim($needle) === '') {
-			return false;
-		}
-		return strpos($haystack, $needle) !== false;
-	}
-
-	private static function add_transfer(array &$map, array $from, array $to, $seconds) {
-		$key = self::node_key($from);
-		$target_key = self::node_key($to);
-		if (!isset($map[$key])) {
-			$map[$key] = array();
-		}
-		foreach ($map[$key] as $existing) {
-			if (self::node_key($existing['node']) === $target_key) {
-				return;
-			}
-		}
-		$map[$key][] = array('node' => $to, 'seconds' => (int) $seconds);
-	}
-
-	private static function merge_transfer_maps(array $primary, array $secondary) {
-		foreach ($secondary as $key => $transfers) {
-			if (!isset($primary[$key])) {
-				$primary[$key] = array();
-			}
-			foreach ($transfers as $transfer) {
-				$exists = false;
-				foreach ($primary[$key] as $existing) {
-					if (self::node_key($existing['node']) === self::node_key($transfer['node'])) {
-						$exists = true;
-						break;
-					}
-				}
-				if (!$exists) {
-					$primary[$key][] = $transfer;
-				}
-			}
-		}
-		return $primary;
-	}
-
-	private static function parse_transfer_map($value) {
-		$map = array();
-		$specs = array_filter(array_map('trim', explode(',', $value)));
-		foreach ($specs as $spec) {
-			$parts = array_map('trim', explode('|', $spec));
-			if (count($parts) < 2) {
-				continue;
-			}
-			$from = self::parse_node_shorthand($parts[0]);
-			$to = self::parse_node_shorthand($parts[1]);
-			$seconds = isset($parts[2]) ? max(0, (int) $parts[2] * MINUTE_IN_SECONDS) : self::DEFAULT_MIN_TRANSFER_SECONDS;
-			if (!$from || !$to) {
-				continue;
-			}
-			$map[self::node_key($from)][] = array('node' => $to, 'seconds' => $seconds);
-			$map[self::node_key($to)][] = array('node' => $from, 'seconds' => $seconds);
-		}
-		return $map;
-	}
-
-	private static function parse_node_shorthand($value) {
-		$value = trim((string) $value);
-		$pos = strpos($value, ':');
-		if ($pos === false) {
-			return null;
-		}
-		$mode = strtolower(substr($value, 0, $pos));
-		$ref = substr($value, $pos + 1);
-		if (!in_array($mode, array('bus', 'train'), true) || $ref === '') {
-			return null;
-		}
-		return array('mode' => $mode, 'ref' => $mode === 'train' ? strtolower($ref) : $ref, 'label' => $ref);
-	}
-
-	private static function dedupe_itineraries(array $itineraries) {
-		$seen = array();
-		$result = array();
-		foreach ($itineraries as $itinerary) {
-			$parts = array();
-			foreach ($itinerary['legs'] as $leg) {
-				$parts[] = implode(':', array($leg['mode'], $leg['journey_ref'], $leg['from_node']['ref'], $leg['to_node']['ref'], $leg['departure_timestamp']));
-			}
-			$key = implode('|', $parts);
-			if (isset($seen[$key])) {
-				continue;
-			}
-			$seen[$key] = true;
-			$result[] = $itinerary;
-		}
-		return $result;
-	}
-
-	private static function collapse_equivalent_itineraries(array $itineraries) {
-		$best = array();
-		foreach ($itineraries as $itinerary) {
-			$key = self::equivalent_itinerary_key($itinerary);
-			$score = self::equivalent_itinerary_score($itinerary);
-			if (!isset($best[$key]) || $score > $best[$key]['score']) {
-				$best[$key] = array(
-					'score' => $score,
-					'itinerary' => $itinerary,
-				);
-			}
-		}
-
-		$result = array();
-		foreach ($best as $item) {
-			$result[] = $item['itinerary'];
-		}
-		return $result;
-	}
-
-	private static function filter_dominated_itineraries(array $itineraries) {
-		$result = array();
-		foreach ($itineraries as $candidate) {
-			$cand_legs = array_values($candidate['legs']);
-			$cand_first = $cand_legs[0];
-			$cand_last = end($cand_legs);
-			$cand_dep = (int) $cand_first['departure_timestamp'];
-			$cand_arr = (int) $cand_last['arrival_timestamp'];
-			$cand_transfers = count($cand_legs) - 1;
-			// 10-minute penalty (600 seconds) per transfer for dominance calculations
-			$cand_penalized_arr = $cand_arr + ($cand_transfers * 600);
-
-			$dominated = false;
-			foreach ($itineraries as $other) {
-				if ($other === $candidate) {
-					continue;
-				}
-				$other_legs = array_values($other['legs']);
-				$other_first = $other_legs[0];
-				$other_last = end($other_legs);
-				$other_dep = (int) $other_first['departure_timestamp'];
-				$other_arr = (int) $other_last['arrival_timestamp'];
-				$other_transfers = count($other_legs) - 1;
-				$other_penalized_arr = $other_arr + ($other_transfers * 600);
-
-				// Other dominates candidate if:
-				// - it departs at the same time or later, AND its penalized arrival is strictly earlier
-				if ($other_dep >= $cand_dep && $other_penalized_arr < $cand_penalized_arr) {
-					$dominated = true;
-					break;
-				}
-				// - it departs strictly later, AND its penalized arrival is the same or earlier
-				if ($other_dep > $cand_dep && $other_penalized_arr <= $cand_penalized_arr) {
-					$dominated = true;
-					break;
-				}
-				// - it departs at the same time, AND its penalized arrival is the same, AND it has strictly fewer transfers
-				if ($other_dep === $cand_dep && $other_penalized_arr === $cand_penalized_arr && $other_transfers < $cand_transfers) {
-					$dominated = true;
-					break;
-				}
-			}
-			if (!$dominated) {
-				$result[] = $candidate;
-			}
-		}
-		return $result;
-	}
-
-	private static function remove_transfers_when_direct_available(array $itineraries) {
-		return $itineraries; // No longer needed since filter_dominated_itineraries handles this better, kept for compatibility if called dynamically
-	}
-
-	private static function remove_later_transfer_variants(array $itineraries) {
-		return $itineraries; // No longer needed since filter_dominated_itineraries handles this better, kept for compatibility if called dynamically
-	}
-
-	private static function is_better_itinerary(array $candidate, array $current) {
-		$candidate_legs = array_values($candidate['legs']);
-		$current_legs = array_values($current['legs']);
-		$candidate_last = end($candidate_legs);
-		$current_last = end($current_legs);
-		if ($candidate_last['arrival_timestamp'] !== $current_last['arrival_timestamp']) {
-			return $candidate_last['arrival_timestamp'] < $current_last['arrival_timestamp'];
-		}
-		if (count($candidate_legs) !== count($current_legs)) {
-			return count($candidate_legs) < count($current_legs);
-		}
-		return self::first_transfer_departure($candidate_legs) < self::first_transfer_departure($current_legs);
-	}
-
-	private static function first_transfer_departure(array $legs) {
-		if (count($legs) < 2) {
-			return PHP_INT_MAX;
-		}
-		return (int) $legs[1]['departure_timestamp'];
-	}
-
-	private static function itinerary_endpoint_key(array $itinerary) {
-		$legs = isset($itinerary['legs']) ? array_values($itinerary['legs']) : array();
-		if (empty($legs)) {
-			return '';
-		}
-		$first = $legs[0];
-		$last = $legs[count($legs) - 1];
-		return self::node_key($first['from_node']) . '>' . self::node_key($last['to_node']);
-	}
-
-	private static function itinerary_relation_key(array $itinerary) {
-
-    $legs = isset($itinerary['legs']) ? array_values($itinerary['legs']) : array();
-
-    if (empty($legs)) {
-        return '';
-    }
-
-    $first = $legs[0];
-    $last = $legs[count($legs) - 1];
-
-    $modes = array();
-
-    foreach ($legs as $leg) {
-        $modes[] = $leg['mode'] . ':' . $leg['line'];
-    }
-
-    return
-        self::node_key($first['from_node']) .
-        '>' .
-        self::node_key($last['to_node']) .
-        '|' .
-        implode('|', $modes);
-}
-
-	private static function equivalent_itinerary_key(array $itinerary) {
-		$legs = isset($itinerary['legs']) ? $itinerary['legs'] : array();
-		if (empty($legs)) {
-			return md5(serialize($itinerary));
-		}
-		$first = $legs[0];
-		$last = $legs[count($legs) - 1];
-		$parts = array(
-			(string) $first['departure_timestamp'],
-			(string) $last['arrival_timestamp'],
-		);
-		foreach ($legs as $leg) {
-			$parts[] = $leg['mode'] . ':' . $leg['journey_ref'];
-		}
-		return implode('|', $parts);
-	}
-
-	private static function equivalent_itinerary_score(array $itinerary) {
-		$legs = isset($itinerary['legs']) ? array_values($itinerary['legs']) : array();
-		if (count($legs) < 2) {
-			return PHP_INT_MAX;
-		}
-		$wait = (int) $legs[1]['departure_timestamp'] - (int) $legs[0]['arrival_timestamp'];
-		return max(0, $wait);
-	}
-
-	private static function add_notices_to_legs(array $legs) {
-		if (empty($legs)) {
-			return $legs;
-		}
-
-		$bus_journey_refs = array();
-		foreach ($legs as $leg) {
-			if ($leg['mode'] === 'bus') {
-				$bus_journey_refs[] = $leg['journey_ref'];
-			}
-		}
-
-		if (empty($bus_journey_refs)) {
-			return $legs;
-		}
-
-		// Initialise notice to empty string for all legs before potentially returning early.
-		foreach ($legs as $index => $leg) {
-			$legs[$index]['notice'] = '';
-		}
-
-		// Guard against missing tables (e.g. before the first import after the schema update).
-		if (!self::table_exists('ovhi', 'notices') || !self::table_exists('ovhi', 'notice_assignments')) {
-			return $legs;
-		}
-
+	private static function lookup_stop_refs_and_names(array $stopplace_codes) {
 		global $wpdb;
-		$bus_journey_refs = array_values(array_unique($bus_journey_refs));
-		$placeholders = implode(',', array_fill(0, count($bus_journey_refs), '%s'));
+		$stopplace_codes = array_values(array_unique(array_filter(array_map('trim', $stopplace_codes))));
+		if (empty($stopplace_codes)) {
+			return array('refs' => array(), 'stopplace_map' => array(), 'names' => array());
+		}
 
-		$footnotes_query = "
-			SELECT na.noticed_object_ref AS journey_ref, GROUP_CONCAT(n.notice_text ORDER BY n.notice_id SEPARATOR ' / ') AS footnote
-			FROM " . self::table('ovhi', 'notice_assignments') . " na
-			INNER JOIN " . self::table('ovhi', 'notices') . " n ON n.notice_id = na.notice_ref
-			WHERE na.noticed_object_ref IN ($placeholders) AND na.name_of_ref_class = 'ServiceJourney'
-			GROUP BY na.noticed_object_ref
-		";
-		$footnotes = $wpdb->get_results($wpdb->prepare($footnotes_query, $bus_journey_refs), ARRAY_A);
-		$footnotes_map = array();
-		if (is_array($footnotes)) {
-			foreach ($footnotes as $f) {
-				$footnotes_map[$f['journey_ref']] = $f['footnote'];
+		$ph = implode(',', array_fill(0, count($stopplace_codes), '%s'));
+		$sql = '
+			SELECT ass.scheduled_stop_point_ref, q.stopplace_code, sp.stopplace_name, s.stop_name
+			FROM ' . self::table('ovhi', 'quays') . ' q
+			INNER JOIN ' . self::table('ovhi', 'assignments') . ' ass ON ass.quay_code = q.quay_code
+			LEFT JOIN ' . self::table('ovhi', 'stopplaces') . ' sp ON sp.stopplace_code = q.stopplace_code
+			LEFT JOIN ' . self::table('ovhi', 'scheduled_stops') . ' s ON s.scheduled_stop_point_ref = ass.scheduled_stop_point_ref
+			WHERE q.stopplace_code IN (' . $ph . ')
+		';
+		$rows = $wpdb->get_results($wpdb->prepare($sql, $stopplace_codes), ARRAY_A);
+
+		$refs = array();
+		$map = array();
+		$names = array();
+
+		if ($rows) {
+			foreach ($rows as $r) {
+				$ref = (string) $r['scheduled_stop_point_ref'];
+				$refs[] = $ref;
+				$map[$ref] = (string) $r['stopplace_code'];
+				$name = trim((string) $r['stopplace_name']);
+				if ($name === '') $name = trim((string) $r['stop_name']);
+				$names[$ref] = $name !== '' ? $name : (string) $r['stopplace_code'];
 			}
 		}
 
-		foreach ($legs as $index => $leg) {
-			if ($leg['mode'] === 'bus') {
-				$ref = $leg['journey_ref'];
-				$legs[$index]['notice'] = isset($footnotes_map[$ref]) ? $footnotes_map[$ref] : '';
-			}
-		}
-
-		return $legs;
-	}
-
-	private static function sort_and_limit_legs(array $legs, $limit) {
-		$legs = self::dedupe_legs($legs);
-		usort(
-			$legs,
-			function ($a, $b) {
-				if ($a['departure_timestamp'] === $b['departure_timestamp']) {
-					return $a['arrival_timestamp'] <=> $b['arrival_timestamp'];
-				}
-				return $a['departure_timestamp'] <=> $b['departure_timestamp'];
-			}
+		return array(
+			'refs' => array_values(array_unique($refs)),
+			'stopplace_map' => $map,
+			'names' => $names,
 		);
-		return array_slice($legs, 0, $limit);
-	}
-
-	private static function dedupe_legs(array $legs) {
-		$seen = array();
-		$result = array();
-		foreach ($legs as $leg) {
-			$key = implode(':', array($leg['mode'], $leg['journey_ref'], $leg['from_node']['ref'], $leg['to_node']['ref'], $leg['departure_timestamp']));
-			if (isset($seen[$key])) {
-				continue;
-			}
-			$seen[$key] = true;
-			$result[] = $leg;
-		}
-		return $result;
-	}
-
-	private static function availability_matches_date(array $availability, $service_date) {
-		$from_date = isset($availability['from_date']) ? (string) $availability['from_date'] : '';
-		$to_date = isset($availability['to_date']) ? (string) $availability['to_date'] : '';
-		$bits = isset($availability['valid_day_bits']) ? (string) $availability['valid_day_bits'] : '';
-		if ($from_date === '' || $to_date === '' || $service_date < $from_date || $service_date > $to_date) {
-			return false;
-		}
-		if ($bits === '') {
-			return true;
-		}
-		$start = new DateTimeImmutable($from_date . ' 00:00:00');
-		$date = new DateTimeImmutable($service_date . ' 00:00:00');
-		$index = (int) $start->diff($date)->format('%a');
-		return $index >= 0 && $index < strlen($bits) && $bits[$index] === '1';
-	}
-
-	private static function footnote_matches_date(array $footnote, $service_date, $dataset_from) {
-		$bits = isset($footnote['run_bits']) ? (string) $footnote['run_bits'] : '';
-		if ($bits === '') {
-			return true;
-		}
-		$start = new DateTimeImmutable($dataset_from . ' 00:00:00');
-		$date = new DateTimeImmutable($service_date . ' 00:00:00');
-		$index = (int) $start->diff($date)->format('%a');
-		return $index >= 0 && $index < strlen($bits) && $bits[$index] === '1';
-	}
-
-	private static function train_dataset_from() {
-		$info = get_option('ovtd_import_info', array());
-		$validity = is_array($info) && isset($info['validity']) ? (string) $info['validity'] : '';
-		if (preg_match('/^(\d{4}-\d{2}-\d{2})\s+t\/m\s+\d{4}-\d{2}-\d{2}$/', $validity, $matches)) {
-			return $matches[1];
-		}
-		return gmdate('Y-m-d');
-	}
-
-	private static function candidate_service_dates($after_timestamp) {
-		$timezone = wp_timezone();
-		$dt = (new DateTimeImmutable('@' . $after_timestamp))->setTimezone($timezone);
-		$dates = array($dt->format('Y-m-d'), $dt->modify('+1 day')->format('Y-m-d'));
-		$seconds = ((int) $dt->format('H') * HOUR_IN_SECONDS) + ((int) $dt->format('i') * MINUTE_IN_SECONDS) + (int) $dt->format('s');
-		if ($seconds < self::SERVICE_DAY_START_SECONDS) {
-			$dates[] = $dt->modify('-1 day')->format('Y-m-d');
-		}
-		return array_values(array_unique($dates));
-	}
-
-	private static function seconds_from_service_midnight($service_date, $timestamp) {
-		$timezone = wp_timezone();
-		$midnight = new DateTimeImmutable($service_date . ' 00:00:00', $timezone);
-		return $timestamp - $midnight->getTimestamp();
-	}
-
-	private static function timestamp_from_service_seconds($service_date, $seconds) {
-		$timezone = wp_timezone();
-		$midnight = new DateTimeImmutable($service_date . ' 00:00:00', $timezone);
-		return $midnight->modify('+' . (int) $seconds . ' seconds')->getTimestamp();
-	}
-
-	private static function parse_when_timestamp($value) {
-		$timezone = wp_timezone();
-		$value = trim((string) $value);
-		if (!preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/', $value)) {
-			return (new DateTimeImmutable('now', $timezone))->getTimestamp();
-		}
-		return (new DateTimeImmutable(str_replace('T', ' ', $value), $timezone))->getTimestamp();
-	}
-
-	private static function page_url($page) {
-		$page = max(0, (int) $page);
-		$args = array('ovrp_page' => $page);
-		if ($page === 0) {
-			return remove_query_arg('ovrp_page');
-		}
-		return add_query_arg($args);
-	}
-
-	private static function default_when_value() {
-		$timezone = wp_timezone();
-		$now = new DateTimeImmutable('now', $timezone);
-		return $now->format('Y-m-d\TH:i');
 	}
 
 	private static function parse_node_value($value) {
-		$parts = explode('|', (string) $value, 2);
-		if (count($parts) !== 2) {
-			return null;
-		}
+		$value = trim((string) $value);
+		if ($value === '') return null;
+		$parts = explode('|', $value, 2);
+		if (count($parts) !== 2) return null;
 		$mode = $parts[0];
 		$ref = $parts[1];
 		if (!in_array($mode, array('bus', 'train'), true) || $ref === '') {
@@ -2567,83 +2422,59 @@ if ($has_train && $has_bus) {
 
 	private static function node_by_value(array $nodes, $value) {
 		$node = self::parse_node_value($value);
-		if (!$node) {
-			return null;
-		}
-		$key = self::node_key($node);
-		return isset($nodes[$key]) ? $nodes[$key] : null;
+		if (!$node) return null;
+		$k = self::node_key($node);
+		return isset($nodes[$k]) ? $nodes[$k] : null;
 	}
 
 	private static function node_by_value_lazy($value) {
 		$node = self::parse_node_value($value);
-		if (!$node) {
-			return null;
-		}
+		if (!$node) return null;
 		return self::lookup_node($node);
 	}
 
 	private static function lookup_node(array $node) {
 		global $wpdb;
 		static $cache = array();
-
-		$key = self::node_key($node);
-		if (array_key_exists($key, $cache)) {
-			return $cache[$key];
+		$k = self::node_key($node);
+		if (array_key_exists($k, $cache)) {
+			return $cache[$k];
 		}
 
 		if ($node['mode'] === 'bus' && self::table_exists('ovhi', 'stopplaces')) {
-			$row = $wpdb->get_row(
-				$wpdb->prepare(
-					'
-					SELECT stopplace_code, stopplace_name, town
-					FROM ' . self::table('ovhi', 'stopplaces') . '
-					WHERE stopplace_code = %s
-					LIMIT 1
-					',
-					$node['ref']
-				),
-				ARRAY_A
-			);
+			$row = $wpdb->get_row($wpdb->prepare('SELECT stopplace_code, stopplace_name, town, latitude, longitude FROM ' . self::table('ovhi', 'stopplaces') . ' WHERE stopplace_code = %s LIMIT 1', $node['ref']), ARRAY_A);
 			if ($row) {
 				$name = trim((string) $row['stopplace_name']);
-				$cache[$key] = array(
+				$cache[$k] = array(
 					'mode' => 'bus',
 					'ref' => (string) $row['stopplace_code'],
 					'name' => $name !== '' ? $name : (string) $row['stopplace_code'],
 					'place' => trim((string) $row['town']),
+					'latitude' => (float) $row['latitude'],
+					'longitude' => (float) $row['longitude'],
 					'label' => self::format_node_label($name, (string) $row['stopplace_code']),
 				);
-				return $cache[$key];
+				return $cache[$k];
 			}
-		}
-
-		if ($node['mode'] === 'train' && self::table_exists('ovtd', 'stations')) {
-			$row = $wpdb->get_row(
-				$wpdb->prepare(
-					'
-					SELECT station_code, station_name
-					FROM ' . self::table('ovtd', 'stations') . '
-					WHERE station_code = %s
-					LIMIT 1
-					',
-					$node['ref']
-				),
-				ARRAY_A
-			);
+		} elseif ($node['mode'] === 'train' && self::table_exists('ovtd', 'stations')) {
+			$row = $wpdb->get_row($wpdb->prepare('SELECT station_code, station_name, x, y FROM ' . self::table('ovtd', 'stations') . ' WHERE station_code = %s LIMIT 1', $node['ref']), ARRAY_A);
 			if ($row) {
 				$name = trim((string) $row['station_name']);
-				$cache[$key] = array(
+				$coords = self::rd_to_wgs84((int) $row['x'], (int) $row['y']);
+				$cache[$k] = array(
 					'mode' => 'train',
 					'ref' => strtolower((string) $row['station_code']),
 					'name' => $name !== '' ? $name : strtoupper((string) $row['station_code']),
 					'place' => self::station_place_name($name),
+					'latitude' => $coords['lat'],
+					'longitude' => $coords['lon'],
 					'label' => self::format_node_label($name, (string) $row['station_code']),
 				);
-				return $cache[$key];
+				return $cache[$k];
 			}
 		}
 
-		$cache[$key] = null;
+		$cache[$k] = null;
 		return null;
 	}
 
@@ -2659,9 +2490,9 @@ if ($has_train && $has_bus) {
 		if (!empty($node['label']) && $node['label'] !== $node['ref']) {
 			return $node['label'];
 		}
-		$key = self::node_key($node);
-		if (isset($nodes[$key])) {
-			return $nodes[$key]['label'];
+		$k = self::node_key($node);
+		if (isset($nodes[$k])) {
+			return $nodes[$k]['label'];
 		}
 		$looked_up = self::lookup_node($node);
 		if ($looked_up && !empty($looked_up['label'])) {
@@ -2672,87 +2503,79 @@ if ($has_train && $has_bus) {
 
 	private static function format_node_label($name, $fallback) {
 		$name = trim((string) $name);
-		if ($name === '') {
-			$name = trim((string) $fallback);
-		}
-		return $name;
+		return $name !== '' ? $name : trim((string) $fallback);
 	}
 
 	private static function bus_direction_label(array $row) {
-		$destination = isset($row['destination_display']) ? trim((string) $row['destination_display']) : '';
-		if ($destination === '') {
-			$destination = isset($row['to_name']) ? trim((string) $row['to_name']) : '';
+		$dest = isset($row['destination_display']) ? trim((string) $row['destination_display']) : '';
+		if ($dest === '' && isset($row['line_name'])) {
+			$dest = trim((string) $row['line_name']);
 		}
-		if ($destination === '') {
-			return '';
-		}
-		if (stripos($destination, 'richting ') === 0) {
-			return $destination;
-		}
-		return 'richting ' . $destination;
+		if ($dest === '') return '';
+		if (stripos($dest, 'richting ') === 0) return $dest;
+		return 'richting ' . $dest;
 	}
 
 	private static function sanitize_hex_colour($value) {
 		$value = strtoupper(trim((string) $value));
 		$value = ltrim($value, '#');
-		if (!preg_match('/^[0-9A-F]{6}$/', $value)) {
-			return '';
-		}
-		return '#' . $value;
+		return preg_match('/^[0-9A-F]{6}$/', $value) ? '#' . $value : '';
 	}
 
 	private static function contrast_text_colour($background) {
 		$background = ltrim(self::sanitize_hex_colour($background), '#');
-		if (strlen($background) !== 6) {
-			return '#FFFFFF';
-		}
+		if (strlen($background) !== 6) return '#FFFFFF';
 		$r = hexdec(substr($background, 0, 2));
 		$g = hexdec(substr($background, 2, 2));
 		$b = hexdec(substr($background, 4, 2));
-		$luminance = (($r * 299) + ($g * 587) + ($b * 114)) / 1000;
-		return $luminance >= 150 ? '#000000' : '#FFFFFF';
+		$lum = (($r * 299) + ($g * 587) + ($b * 114)) / 1000;
+		return $lum >= 150 ? '#000000' : '#FFFFFF';
 	}
 
-	private static function regional_town_sql($column) {
-		$parts = array();
-		foreach (self::REGIONAL_TOWNS as $town) {
-			$parts[] = $column . " = '" . esc_sql($town) . "'";
+	private static function rd_to_wgs84($x, $y) {
+		$x = (float) $x;
+		$y = (float) $y;
+		if ($x == 0.0 && $y == 0.0) return array('lat' => 0.0, 'lon' => 0.0);
+		if ($x > 0 && $x < 100000 && $y > 0 && $y < 100000) {
+			$x *= 10;
+			$y *= 10;
 		}
-		return '(' . implode(' OR ', $parts) . ')';
+		$dx = ($x - 155000) / 100000;
+		$dy = ($y - 463000) / 100000;
+		$lat = 52.15517 + (3235.65389 * $dy - 32.58297 * pow($dx, 2) - 0.24750 * pow($dy, 2) - 0.84978 * pow($dx, 2) * $dy - 0.06550 * pow($dy, 3)) / 3600;
+		$lon = 5.387206 + (5260.52916 * $dx + 105.94684 * $dx * $dy + 2.45656 * $dx * pow($dy, 2) - 0.81885 * pow($dx, 3)) / 3600;
+		return array('lat' => $lat, 'lon' => $lon);
+	}
+
+	private static function coordinate_distance_meters(array $first, array $second) {
+		$lat1 = isset($first['latitude']) ? (float) $first['latitude'] : 0.0;
+		$lon1 = isset($first['longitude']) ? (float) $first['longitude'] : 0.0;
+		$lat2 = isset($second['latitude']) ? (float) $second['latitude'] : 0.0;
+		$lon2 = isset($second['longitude']) ? (float) $second['longitude'] : 0.0;
+		if ($lat1 == 0.0 || $lon1 == 0.0 || $lat2 == 0.0 || $lon2 == 0.0) return null;
+		$dLat = deg2rad($lat2 - $lat1);
+		$dLon = deg2rad($lon2 - $lon1);
+		$a = sin($dLat / 2) ** 2 + cos(deg2rad($lat1)) * cos(deg2rad($lat2)) * sin($dLon / 2) ** 2;
+		$a = min(1.0, max(0.0, $a));
+		return 6371000 * 2 * atan2(sqrt($a), sqrt(1 - $a));
 	}
 
 	private static function station_place_name($station_name) {
 		$name = trim((string) $station_name);
-		if ($name === '') {
-			return '';
-		}
-
+		if ($name === '') return '';
 		$parts = preg_split('/\s+/', $name);
-		if (!$parts || count($parts) < 2) {
-			return $name;
-		}
-
-		$last = strtolower((string) end($parts));
-		$suffixes = array(
-			'centrum',
-			'centraal',
-			'station noord',
-			'oost',
-			'zuid',
-			'west',
-			'park',
-			'poort',
-			'europapark',
-			'goederen',
-			'haven',
-			'wijk',
-		);
-
-		if (in_array($last, $suffixes, true)) {
+		if (!$parts || count($parts) < 2) return $name;
+		$last_two = strtolower(implode(' ', array_slice($parts, -2)));
+		if ($last_two === 'station noord') {
+			array_pop($parts);
 			array_pop($parts);
 			return implode(' ', $parts);
 		}
-
+		$suffixes = array('centrum', 'centraal', 'oost', 'zuid', 'west', 'park', 'poort', 'europapark', 'haven', 'wijk');
+		if (in_array(strtolower((string) end($parts)), $suffixes, true)) {
+			array_pop($parts);
+			return implode(' ', $parts);
+		}
 		return $name;
 	}
 
@@ -2777,24 +2600,6 @@ if ($has_train && $has_bus) {
 		return isset($map[$train_type]) ? $map[$train_type] : ($train_type !== '' ? mb_substr($train_type, 0, 3) : 'Trein');
 	}
 
-	/**
-	 * Build the "richting X" text for a leg, prefixed with the line code
-	 * when one is known (e.g. "RSx richting Veendam"). Regional operators
-	 * such as Arriva and Blauwnet already deliver this via IFF; NS is
-	 * expected to start delivering the same field from December. The round
-	 * badge (train_badge()) keeps showing the abbreviated train type
-	 * regardless, since that is derived from train_type directly.
-	 */
-	private static function format_line_name($line_code, $destination_name) {
-		$destination_name = trim((string) $destination_name);
-		if ($destination_name === '') {
-			return '';
-		}
-		$line_code = strtoupper(trim((string) $line_code));
-		$prefix = $line_code !== '' ? $line_code . ' ' : '';
-		return $prefix . 'richting ' . $destination_name;
-	}
-
 	private static function format_timestamp($timestamp) {
 		return wp_date('H:i', $timestamp);
 	}
@@ -2802,9 +2607,7 @@ if ($has_train && $has_bus) {
 	private static function format_service_seconds($seconds) {
 		$seconds = (int) $seconds;
 		$seconds = $seconds % DAY_IN_SECONDS;
-		if ($seconds < 0) {
-			$seconds += DAY_IN_SECONDS;
-		}
+		if ($seconds < 0) $seconds += DAY_IN_SECONDS;
 		return sprintf('%02d:%02d', floor($seconds / HOUR_IN_SECONDS), floor(($seconds % HOUR_IN_SECONDS) / MINUTE_IN_SECONDS));
 	}
 
@@ -2817,66 +2620,987 @@ if ($has_train && $has_bus) {
 		}
 		return $minutes . 'm';
 	}
+	/* =========================================================================
+	   FRONTEND RENDERING & SHORTCODE
+	   ========================================================================= */
+
+	public static function render_shortcode($atts) {
+		$atts = shortcode_atts(
+			array(
+				'limit' => 3,
+				'min_transfer' => 3,
+				'max_transfers' => 4,
+				'transfers' => '',
+			),
+			$atts,
+			'ov_reisplanner'
+		);
+
+		if (!self::dependencies_available()) {
+			return '<p>De reisplanner heeft eerst geimporteerde halte- en treindata nodig.</p>';
+		}
+		self::maybe_add_runtime_indexes();
+
+		$from_val = isset($_GET['ovrp_from']) ? sanitize_text_field(wp_unslash($_GET['ovrp_from'])) : '';
+		$to_val = isset($_GET['ovrp_to']) ? sanitize_text_field(wp_unslash($_GET['ovrp_to'])) : '';
+		$when_val = isset($_GET['ovrp_when']) ? sanitize_text_field(wp_unslash($_GET['ovrp_when'])) : self::default_when_value();
+		$from = self::parse_node_value($from_val);
+		$to = self::parse_node_value($to_val);
+		$page_size = max(1, min(10, (int) $atts['limit']));
+		$page = isset($_GET['ovrp_page']) ? max(0, (int) $_GET['ovrp_page']) : 0;
+		$request_limit = min(60, (($page + 1) * $page_size) + 1);
+		$min_transfer_seconds = max(self::DEFAULT_MIN_TRANSFER_SECONDS, ((int) $atts['min_transfer']) * MINUTE_IN_SECONDS);
+		$max_transfers = max(0, min(4, (int) $atts['max_transfers']));
+
+		self::enqueue_frontend_style();
+
+		$output = '<div class="ovrp-wrapper" data-min-transfer="' . esc_attr($atts['min_transfer']) . '" data-max-transfers="' . esc_attr($max_transfers) . '" data-limit="' . esc_attr($page_size) . '" data-plan-nonce="' . esc_attr(wp_create_nonce('ovrp_plan_nonce')) . '">';
+		$output .= self::render_form($from_val, $to_val, $when_val);
+		$output .= self::render_autocomplete_script();
+
+		$output .= '<div class="ovrp-results-container">';
+		if ($from && $to && self::node_key($from) === self::node_key($to)) {
+			$output .= '<p>Kies twee verschillende haltes of stations.</p>';
+		} elseif ($from && $to) {
+			$transfer_map = self::merge_transfer_maps(
+				self::build_auto_transfer_map(),
+				self::parse_transfer_map((string) $atts['transfers'])
+			);
+			$after_timestamp = self::parse_when_timestamp($when_val);
+			$search = self::route_search_service(
+				$from,
+				$to,
+				$after_timestamp,
+				$request_limit,
+				$min_transfer_seconds,
+				$max_transfers,
+				$transfer_map
+			);
+			$output .= self::render_results($search['itineraries'], array(), $min_transfer_seconds, $page, $page_size);
+		}
+		$output .= '</div>';
+
+		$output .= '</div>';
+		return $output;
+	}
+
+	private static function render_form($from_value, $to_value, $when_value) {
+		$action = esc_url(remove_query_arg(array('ovrp_from', 'ovrp_to', 'ovrp_when', 'ovrp_page')));
+		$html = '<form class="ovrp-form" method="get" action="' . $action . '">';
+
+		foreach ($_GET as $key => $value) {
+			if (in_array($key, array('ovrp_from', 'ovrp_to', 'ovrp_when', 'ovrp_page'), true) || is_array($value)) {
+				continue;
+			}
+			$html .= '<input type="hidden" name="' . esc_attr($key) . '" value="' . esc_attr(wp_unslash($value)) . '" />';
+		}
+
+		$html .= self::render_node_search('ovrp_from', 'Van', $from_value);
+		$html .= '<button type="button" class="ovrp-swap-btn" title="Wissel van en naar" aria-label="Wissel van en naar">&#x21C5;</button>';
+		$html .= self::render_node_search('ovrp_to', 'Naar', $to_value);
+		$html .= '<div class="ovrp-when-wrap"><label>Vertrek vanaf<div class="ovrp-when-row"><input type="datetime-local" name="ovrp_when" value="' . esc_attr($when_value) . '" /><button type="button" class="ovrp-now-btn" title="Huidige tijd instellen">Nu</button></div></label></div>';
+		$html .= '<button type="submit" class="ovrp-submit-btn">Plan reis</button>';
+		$html .= '</form>';
+		return $html;
+	}
+
+	private static function render_node_search($name, $label, $selected) {
+		$selected_node = self::node_by_value_lazy($selected);
+		$display_val = $selected_node ? $selected_node['name'] : '';
+		$id = 'ovrp-search-' . sanitize_key($name);
+		$suggestions_id = $id . '-suggestions';
+
+		$html = '<div class="ovrp-search-field">';
+		$html .= '<label for="' . esc_attr($id) . '">' . esc_html($label) . '</label>';
+		$html .= '<input type="hidden" name="' . esc_attr($name) . '" value="' . esc_attr($selected_node ? self::node_value($selected_node) : '') . '" data-ovrp-node-value />';
+		$html .= '<input id="' . esc_attr($id) . '" type="search" value="' . esc_attr($display_val) . '" placeholder="Typ de eerste letters..." autocomplete="off" aria-autocomplete="list" aria-controls="' . esc_attr($suggestions_id) . '" aria-expanded="false" data-ovrp-node-search />';
+		$html .= '<div id="' . esc_attr($suggestions_id) . '" class="ovrp-suggestions" role="listbox" data-ovrp-suggestions hidden></div>';
+		$html .= '</div>';
+		return $html;
+	}
+
+	private static function render_results(array $itineraries, array $nodes, $min_transfer_seconds, $page, $page_size) {
+		if (empty($itineraries)) {
+			return '<div class="ovrp-results"><p class="ovrp-no-results">Geen geplande reis gevonden voor dit tijdstip. Controleer de geselecteerde haltes of probeer een ander vertrekmoment.</p></div>';
+		}
+
+		$page = max(0, (int) $page);
+		$page_size = max(1, (int) $page_size);
+		$offset = $page * $page_size;
+		$visible = array_slice($itineraries, $offset, $page_size);
+		$has_prev = $page > 0;
+		$has_next = count($itineraries) > ($offset + $page_size);
+
+		if (empty($visible) && $page > 0) {
+			return '<div class="ovrp-results">' . self::render_result_nav($page, $has_prev, false, $page_size) . '<p>Er zijn geen verdere geplande ritten gevonden.</p></div>';
+		}
+
+		$html = '<div class="ovrp-results">';
+		$html .= '<p class="ovrp-note">Geplande opties ' . esc_html((string) ($offset + 1)) . '-' . esc_html((string) ($offset + count($visible))) . '.</p>';
+		$html .= self::render_result_nav($page, $has_prev, $has_next, $page_size);
+
+		foreach ($visible as $itinerary) {
+			$first = $itinerary['legs'][0];
+			$last = end($itinerary['legs']);
+			$first_dep = self::leg_departure_timestamp($first);
+			$last_arr = self::leg_arrival_timestamp($last);
+
+			$service_modes = array();
+			foreach ($itinerary['legs'] as $leg) {
+				$service_modes[self::leg_mode_code($leg)] = true;
+			}
+			$badge_text = implode('+', array_keys($service_modes));
+			$realtime_summary = self::itinerary_realtime_summary($itinerary);
+
+			$html .= '<article class="ovrp-card" role="button" tabindex="0" aria-label="Toon alle tussenhaltes van deze reis">';
+			$html .= '<div class="ovrp-card-head">';
+			$html .= self::render_badge($first, 'ovrp-mobile-badge', $badge_text);
+			$html .= '<span class="ovrp-card-trip">' . esc_html(self::format_timestamp($first_dep) . ' - ' . self::format_timestamp($last_arr)) . ' van ' . esc_html(self::node_label($first['from_node'], $nodes)) . ' naar ' . esc_html(self::node_label($last['to_node'], $nodes)) . '</span>';
+			$html .= '<span class="ovrp-card-action">Alle haltes</span>';
+			$html .= '</div>';
+
+			$transfers_count = count($itinerary['legs']) - 1;
+			$html .= '<div class="ovrp-card-meta">' . esc_html(self::duration_label($last_arr - $first_dep)) . ' / ' . esc_html((string) $transfers_count) . ' overstap(pen)';
+			if (!empty($realtime_summary['label'])) {
+				$html .= ' · <span class="ovrp-rt-badge">' . esc_html($realtime_summary['label']) . '</span>';
+			}
+			$html .= '</div>';
+
+			$html .= '<div class="ovrp-mobile-card-stops">';
+			foreach ($itinerary['legs'] as $index => $leg) {
+				if ($index > 0) {
+					$prev = $itinerary['legs'][$index - 1];
+					$transfer_dur = self::leg_departure_timestamp($leg) - self::leg_arrival_timestamp($prev);
+					$html .= '<div class="ovrp-transfer">Overstap: ' . esc_html(self::duration_label($transfer_dur)) . '</div>';
+				}
+				$html .= '<div class="ovrp-mobile-stop-row">';
+				$html .= '<span>' . self::render_badge($leg, 'ovrp-badge', self::leg_mode_label($leg) . ' ' . $leg['line']) . ' ' . esc_html(self::node_label($leg['from_node'], $nodes)) . ' naar ' . esc_html(self::node_label($leg['to_node'], $nodes)) . '</span>';
+				$html .= '<strong>' . esc_html(self::format_timestamp(self::leg_departure_timestamp($leg)) . '-' . self::format_timestamp(self::leg_arrival_timestamp($leg))) . '</strong>';
+				if ($leg['line_name'] !== '') {
+					$html .= '<small>' . esc_html($leg['line_name']) . '</small>';
+				}
+				$amenity_html = self::render_amenity_icons($leg);
+				if ($amenity_html !== '') {
+					$html .= '<div class="ovrp-amenities">' . $amenity_html . '</div>';
+				}
+				if (!empty($leg['notice'])) {
+					$html .= '<div class="ovrp-leg-notice">⚠️ ' . esc_html($leg['notice']) . '</div>';
+				}
+				$html .= '</div>';
+			}
+			$html .= '</div>';
+
+			$html .= self::render_itinerary_detail($itinerary, $nodes);
+			$html .= '</article>';
+		}
+
+		$html .= self::render_result_nav($page, $has_prev, $has_next, $page_size);
+		$html .= '</div>';
+		return $html;
+	}
+
+	private static function render_result_nav($page, $has_previous, $has_next, $page_size) {
+		if (!$has_previous && !$has_next) {
+			return '';
+		}
+		$html = '<nav class="ovrp-result-nav" aria-label="Reisopties">';
+		if ($has_previous) {
+			$html .= '<a href="' . esc_url(self::page_url(max(0, (int) $page - 1))) . '" data-page="' . esc_attr(max(0, (int) $page - 1)) . '">&larr; Vorige ' . esc_html((string) $page_size) . ' ritten</a>';
+		} else {
+			$html .= '<span></span>';
+		}
+		if ($has_next) {
+			$html .= '<a href="' . esc_url(self::page_url((int) $page + 1)) . '" data-page="' . esc_attr((int) $page + 1) . '">Volgende ' . esc_html((string) $page_size) . ' ritten &rarr;</a>';
+		}
+		$html .= '</nav>';
+		return $html;
+	}
+
+	private static function page_url($page) {
+		return add_query_arg('ovrp_page', (int) $page);
+	}
+
+	private static function render_badge(array $leg, $class_name, $label) {
+		$background = isset($leg['colour']) ? self::sanitize_hex_colour((string) $leg['colour']) : '';
+		$text = isset($leg['text_colour']) ? self::sanitize_hex_colour((string) $leg['text_colour']) : '';
+		$style = '';
+		if ($background !== '') {
+			if ($text === '') {
+				$text = self::contrast_text_colour($background);
+			}
+			$style = ' style="background-color:' . esc_attr($background) . ';color:' . esc_attr($text) . ';"';
+		}
+		return '<span class="' . esc_attr($class_name) . '"' . $style . '>' . esc_html($label) . '</span>';
+	}
+
+	private static function leg_mode_label(array $leg) {
+		if ($leg['mode'] === 'train') {
+			return 'Trein';
+		}
+		$service_mode = isset($leg['service_mode']) ? strtolower((string) $leg['service_mode']) : 'bus';
+		if (in_array($service_mode, array('water', 'ferry', 'boat'), true)) return 'Veer';
+		if (in_array($service_mode, array('tram', 'streetcar'), true)) return 'Tram';
+		if (in_array($service_mode, array('metro', 'subway'), true)) return 'Metro';
+		return 'Buslijn';
+	}
+
+	private static function leg_mode_code(array $leg) {
+		$label = self::leg_mode_label($leg);
+		$codes = array('Trein' => 'T', 'Veer' => 'V', 'Tram' => 'Tr', 'Metro' => 'M', 'Buslijn' => 'B');
+		return isset($codes[$label]) ? $codes[$label] : 'OV';
+	}
+
+	private static function render_itinerary_detail(array $itinerary, array $nodes) {
+		$payload = array();
+		foreach ($itinerary['legs'] as $leg) {
+			$item = array(
+				'mode' => $leg['mode'],
+				'journey_ref' => $leg['journey_ref'],
+				'from' => self::node_value($leg['from_node']),
+				'to' => self::node_value($leg['to_node']),
+				'line' => $leg['line'],
+				'service_mode' => isset($leg['service_mode']) ? $leg['service_mode'] : 'bus',
+				'from_order' => $leg['from_order'],
+				'to_order' => $leg['to_order'],
+				'departure_timestamp' => self::leg_departure_timestamp($leg),
+				'arrival_timestamp' => self::leg_arrival_timestamp($leg),
+				'attributes' => isset($leg['attributes']) ? $leg['attributes'] : '',
+				'notice' => isset($leg['notice']) ? $leg['notice'] : '',
+			);
+			if ($leg['mode'] === 'bus') {
+				$item['pattern_ref'] = isset($leg['service_journey_pattern_ref']) ? $leg['service_journey_pattern_ref'] : '';
+				$item['time_ref'] = isset($leg['time_demand_type_ref']) ? $leg['time_demand_type_ref'] : '';
+				$item['base_departure_seconds'] = isset($leg['base_departure_seconds']) ? $leg['base_departure_seconds'] : 0;
+			}
+			$payload[] = $item;
+		}
+		$encoded = base64_encode((string) wp_json_encode($payload));
+		return '<div class="ovrp-mobile-detail" data-itinerary="' . esc_attr($encoded) . '" data-nonce="' . esc_attr(wp_create_nonce('ovrp_route_details')) . '" hidden></div>';
+	}
+
+	private static function render_itinerary_detail_content(array $itinerary, array $nodes) {
+		$html = '<div class="ovrp-mobile-detail-title">Volledige reis</div>';
+		foreach ($itinerary['legs'] as $index => $leg) {
+			if ($index > 0) {
+				$prev = $itinerary['legs'][$index - 1];
+				$transfer_dur = self::leg_departure_timestamp($leg) - self::leg_arrival_timestamp($prev);
+				$html .= '<div class="ovrp-mobile-detail-row ovrp-mobile-detail-transfer"><span>Overstap</span><strong>' . esc_html(self::duration_label($transfer_dur)) . '</strong></div>';
+			}
+			$html .= '<div class="ovrp-mobile-detail-title">' . esc_html(self::leg_mode_label($leg) . ' ' . $leg['line']) . ': ' . esc_html(self::node_label($leg['from_node'], $nodes)) . ' naar ' . esc_html(self::node_label($leg['to_node'], $nodes)) . '</div>';
+			$amenities = self::render_amenity_icons($leg);
+			if ($amenities !== '') {
+				$html .= '<div class="ovrp-amenities ovrp-detail-amenities">' . $amenities . '</div>';
+			}
+			if (!empty($leg['notice'])) {
+				$html .= '<div class="ovrp-mobile-detail-notice">⚠️ ' . esc_html($leg['notice']) . '</div>';
+			}
+			$rows = self::get_leg_detail_rows($leg);
+			foreach ($rows as $row) {
+				$html .= '<div class="ovrp-mobile-detail-row">';
+				$html .= '<span>' . esc_html($row['name']);
+				if (!empty($row['platform'])) {
+					$html .= '<small>' . esc_html($row['platform']) . '</small>';
+				}
+				$html .= '</span>';
+				$html .= '<strong>' . esc_html($row['time']) . '</strong>';
+				$html .= '</div>';
+			}
+		}
+		return $html;
+	}
+
+	private static function render_amenity_icons(array $leg) {
+		if ($leg['mode'] !== 'train' || empty($leg['attributes'])) {
+			return '';
+		}
+
+		$raw = (string) $leg['attributes'];
+		$codes = preg_split('/[\s,]+/', strtoupper($raw), -1, PREG_SPLIT_NO_EMPTY);
+		if (empty($codes)) {
+			return '';
+		}
+
+		$amenity_map = array(
+			'ROL'  => array('title' => 'Rolstoel toegankelijk', 'svg' => '<path d="M12 2a2 2 0 100 4 2 2 0 000-4zm-1 6h2v5h3v2h-4a1 1 0 01-1-1V8zm-1 3a4 4 0 104 4h-2a2 2 0 11-2-2v-2z"/>'),
+			'WIFI' => array('title' => 'WiFi in de trein', 'svg' => '<path d="M12 18a1.5 1.5 0 100 3 1.5 1.5 0 000-3zm-4.95-3.54a7 7 0 019.9 0l1.41-1.42a9 9 0 00-12.72 0l1.41 1.42zm-2.83-2.82a11 11 0 0115.56 0l1.41-1.42a13 13 0 00-18.38 0l1.41 1.42z"/>'),
+			'WC'   => array('title' => 'Toilet aanwezig', 'svg' => '<path d="M7 3h2v5H7V3zm8 0h2v5h-2V3zm-9 7h12v2a6 6 0 01-12 0v-2zm2 8h8v3H8v-3z"/>'),
+			'FTS'  => array('title' => 'Fiets meenemen toegestaan', 'svg' => '<path d="M5 14a4 4 0 100 8 4 4 0 000-8zm0 6a2 2 0 110-4 2 2 0 010 4zm14-6a4 4 0 100 8 4 4 0 000-8zm0 6a2 2 0 110-4 2 2 0 010 4zM12 9a2 2 0 100-4 2 2 0 000 4zm-1 2h2l2 4h-2l-1-2h-2l-1 2H7l4-4z"/>'),
+			'STIL' => array('title' => 'Stiltezone', 'svg' => '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>'),
+		);
+
+		$rendered = array();
+		foreach ($codes as $code) {
+			if (isset($amenity_map[$code]) && !isset($rendered[$code])) {
+				$info = $amenity_map[$code];
+				$rendered[$code] = '<span class="ovrp-amenity" data-title="' . esc_attr($info['title']) . '"><svg viewBox="0 0 24 24" fill="currentColor">' . $info['svg'] . '</svg></span>';
+			}
+		}
+
+		return implode('', $rendered);
+	}
+
+	private static function itinerary_realtime_summary(array $itinerary) {
+		$max_delay = 0;
+		$cancelled = false;
+		foreach ($itinerary['legs'] as $leg) {
+			if (!empty($leg['realtime_is_cancelled'])) {
+				$cancelled = true;
+			}
+			if (isset($leg['realtime_delay_seconds']) && $leg['realtime_delay_seconds'] > $max_delay) {
+				$max_delay = $leg['realtime_delay_seconds'];
+			}
+		}
+
+		$label = '';
+		if ($cancelled) {
+			$label = 'Rit vervallen';
+		} elseif ($max_delay >= 60) {
+			$label = '+ ' . self::duration_label($max_delay);
+		}
+		return array('label' => $label, 'delay_seconds' => $max_delay, 'cancelled' => $cancelled);
+	}
+
+	private static function render_autocomplete_script() {
+		$bus_info = get_option('ovhi_import_info', array());
+		$train_info = get_option('ovtd_import_info', array());
+		$bus_rev = is_array($bus_info) && isset($bus_info['imported_at']) ? (string) $bus_info['imported_at'] : '';
+		$train_rev = is_array($train_info) && isset($train_info['imported_at']) ? (string) $train_info['imported_at'] : '';
+		$index_version = md5(self::VERSION . '|' . self::ROUTING_VERSION . '|' . $bus_rev . '|' . $train_rev);
+
+		return '<script>
+(function(){
+	var nodeIndex = [];
+	var nodeIndexReady = false;
+	var nodeIndexStorageKey = "ovrp-node-index-' . esc_js($index_version) . '";
+	var ajaxUrl = "' . esc_url(admin_url('admin-ajax.php')) . '";
+
+	try {
+		var stored = localStorage.getItem(nodeIndexStorageKey);
+		if(stored){
+			var parsed = JSON.parse(stored);
+			if(Array.isArray(parsed)){
+				nodeIndex = parsed;
+				nodeIndexReady = true;
+			}
+		}
+	} catch(e) {}
+
+	function normalize(val){
+		return (val || "").toString().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+	}
+
+	var nodeIndexPromise = nodeIndexReady ? Promise.resolve(nodeIndex) : fetch(ajaxUrl + "?action=ovrp_node_index", { credentials: "same-origin" })
+		.then(function(r){ return r.json(); })
+		.then(function(json){
+			if(json && json.success && Array.isArray(json.data.nodes)){
+				nodeIndex = json.data.nodes;
+				nodeIndexReady = true;
+				try { localStorage.setItem(nodeIndexStorageKey, JSON.stringify(nodeIndex)); } catch(e) {}
+			}
+			return nodeIndex;
+		});
+
+	function clearSuggestions(box, state){
+		box.innerHTML = "";
+		box.hidden = true;
+		if(state){ state.activeIndex = -1; state.matches = []; }
+	}
+
+	document.querySelectorAll(".ovrp-search-field").forEach(function(field){
+		var input = field.querySelector("[data-ovrp-node-search]");
+		var hidden = field.querySelector("[data-ovrp-node-value]");
+		var box = field.querySelector("[data-ovrp-suggestions]");
+		var state = { matches: [], activeIndex: -1, searchToken: 0, fallbackTimer: null };
+
+		function selectNode(node){
+			if(!node) return;
+			input.value = node[1];
+			hidden.value = node[0];
+			input.dispatchEvent(new Event("change", {bubbles:true}));
+			hidden.dispatchEvent(new Event("change", {bubbles:true}));
+			clearSuggestions(box, state);
+			input.setAttribute("aria-expanded", "false");
+		}
+
+		function renderMatches(){
+			if(!state.matches.length){ clearSuggestions(box, state); input.setAttribute("aria-expanded", "false"); return; }
+			box.innerHTML = state.matches.map(function(node, idx){
+				var activeClass = idx === state.activeIndex ? " class=\"is-active\" aria-selected=\"true\"" : "";
+				return "<button type=\"button\" role=\"option\" data-index=\"" + idx + "\"" + activeClass + "><strong>" + escapeHtml(node[1]) + "</strong><span>" + escapeHtml(node[2] + (node[3] ? " | " + node[3] : "")) + "</span></button>";
+			}).join("");
+			box.hidden = false;
+			input.setAttribute("aria-expanded", "true");
+		}
+
+		function findMatches(){
+			if(!nodeIndexReady) return [];
+			var q = normalize(input.value);
+			if(!q) return [];
+			return nodeIndex.filter(function(node){
+				var name = node[4] || "";
+				var searchable = node[5] || "";
+				return name.indexOf(q) === 0 || searchable.indexOf(q) !== -1;
+			}).slice(0, 8);
+		}
+
+		function updateHighlight(){
+			box.querySelectorAll("button").forEach(function(btn, idx){
+				if(idx === state.activeIndex){
+					btn.classList.add("is-active");
+					btn.setAttribute("aria-selected", "true");
+					btn.scrollIntoView({ block: "nearest" });
+				} else {
+					btn.classList.remove("is-active");
+					btn.removeAttribute("aria-selected");
+				}
+			});
+		}
+
+		input.addEventListener("input", function(){
+			hidden.value = "";
+			var q = input.value.trim();
+			if(q.length < 1){ clearSuggestions(box, state); input.setAttribute("aria-expanded", "false"); return; }
+			state.searchToken++;
+			var currentToken = state.searchToken;
+
+			if(!nodeIndexReady){
+				clearTimeout(state.fallbackTimer);
+				state.fallbackTimer = setTimeout(function(){
+					fetch(ajaxUrl + "?action=ovrp_autocomplete&q=" + encodeURIComponent(q), { credentials: "same-origin" })
+						.then(function(r){ return r.json(); })
+						.then(function(json){
+							if(currentToken !== state.searchToken || !json || !json.success) return;
+							state.matches = json.data;
+							state.activeIndex = -1;
+							renderMatches();
+						});
+				}, 60);
+				return;
+			}
+			state.matches = findMatches();
+			state.activeIndex = -1;
+			renderMatches();
+		});
+
+		input.addEventListener("keydown", function(e){
+			var buttons = box.querySelectorAll("button");
+			if(box.hidden || !buttons.length) return;
+			if(e.key === "ArrowDown"){
+				e.preventDefault();
+				state.activeIndex = (state.activeIndex + 1) % buttons.length;
+				updateHighlight();
+			} else if(e.key === "ArrowUp"){
+				e.preventDefault();
+				state.activeIndex = (state.activeIndex - 1 + buttons.length) % buttons.length;
+				updateHighlight();
+			} else if(e.key === "Enter"){
+				if(state.activeIndex >= 0 && state.activeIndex < buttons.length){
+					e.preventDefault();
+					selectNode(state.matches[state.activeIndex]);
+				}
+			} else if(e.key === "Escape"){
+				e.preventDefault();
+				clearSuggestions(box, state);
+				input.setAttribute("aria-expanded", "false");
+			}
+		});
+
+		box.addEventListener("click", function(e){
+			var btn = e.target.closest("button[data-index]");
+			if(btn){
+				e.preventDefault();
+				selectNode(state.matches[parseInt(btn.getAttribute("data-index"), 10)]);
+			}
+		});
+
+		input.addEventListener("blur", function(){
+			setTimeout(function(){ clearSuggestions(box, state); input.setAttribute("aria-expanded", "false"); }, 150);
+		});
+	});
+
+	document.querySelectorAll(".ovrp-swap-btn").forEach(function(btn){
+		btn.addEventListener("click", function(){
+			var form = btn.closest("form");
+			if(!form) return;
+			var fromSearch = form.querySelector("#ovrp-search-ovrp_from");
+			var fromHidden = form.querySelector("[name=\"ovrp_from\"]");
+			var toSearch = form.querySelector("#ovrp-search-ovrp_to");
+			var toHidden = form.querySelector("[name=\"ovrp_to\"]");
+			if(fromSearch && toSearch && fromHidden && toHidden){
+				var tmpText = fromSearch.value;
+				var tmpVal = fromHidden.value;
+				fromSearch.value = toSearch.value;
+				fromHidden.value = toHidden.value;
+				toSearch.value = tmpText;
+				toHidden.value = tmpVal;
+			}
+		});
+	});
+
+	function getLocalNowString(){
+		var d = new Date();
+		var pad = function(n){ return (n < 10 ? "0" : "") + n; };
+		return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+	}
+
+	document.querySelectorAll(".ovrp-now-btn").forEach(function(btn){
+		btn.addEventListener("click", function(e){
+			e.preventDefault();
+			var form = btn.closest("form");
+			if(!form) return;
+			var whenInput = form.querySelector("[name=\"ovrp_when\"]");
+			if(whenInput){
+				whenInput.value = getLocalNowString();
+			}
+			var fromHidden = form.querySelector("[name=\"ovrp_from\"]");
+			var toHidden = form.querySelector("[name=\"ovrp_to\"]");
+			if(fromHidden && fromHidden.value && toHidden && toHidden.value){
+				if(form.requestSubmit){
+					form.requestSubmit();
+				} else {
+					form.dispatchEvent(new Event("submit", {cancelable:true}));
+				}
+			}
+		});
+	});
+
+	document.querySelectorAll(".ovrp-form input[name=\"ovrp_when\"]").forEach(function(inp){
+		if(!inp.value){
+			inp.value = getLocalNowString();
+		}
+	});
+
+	document.querySelectorAll(".ovrp-form").forEach(function(form){
+		form.addEventListener("submit", function(e){
+			var wrapper = form.closest(".ovrp-wrapper");
+			var fromHidden = form.querySelector("[name=\"ovrp_from\"]");
+			var toHidden = form.querySelector("[name=\"ovrp_to\"]");
+			var whenInput = form.querySelector("[name=\"ovrp_when\"]");
+			var fromSearch = form.querySelector("#ovrp-search-ovrp_from");
+			var toSearch = form.querySelector("#ovrp-search-ovrp_to");
+
+			if(!fromHidden.value && fromSearch && fromSearch.value.trim()){
+				var qFrom = normalize(fromSearch.value);
+				var matchFrom = nodeIndex.find(function(n){ return normalize(n[1]) === qFrom; });
+				if(matchFrom){ fromHidden.value = matchFrom[0]; }
+			}
+			if(!toHidden.value && toSearch && toSearch.value.trim()){
+				var qTo = normalize(toSearch.value);
+				var matchTo = nodeIndex.find(function(n){ return normalize(n[1]) === qTo; });
+				if(matchTo){ toHidden.value = matchTo[0]; }
+			}
+
+			if(!fromHidden.value || !toHidden.value){
+				return;
+			}
+
+			e.preventDefault();
+			var resultsContainer = wrapper ? wrapper.querySelector(".ovrp-results-container") : null;
+			if(resultsContainer){
+				resultsContainer.innerHTML = "<div class=\"ovrp-loading\"><div class=\"ovrp-spinner\"></div><span>Reisopties berekenen...</span></div>";
+			}
+
+			var body = new FormData();
+			body.append("action", "ovrp_plan");
+			body.append("nonce", wrapper ? wrapper.getAttribute("data-plan-nonce") || "" : "");
+			body.append("from", fromHidden.value);
+			body.append("to", toHidden.value);
+			body.append("when", whenInput ? whenInput.value : "");
+			body.append("limit", wrapper ? wrapper.getAttribute("data-limit") || "3" : "3");
+			body.append("min_transfer", wrapper ? wrapper.getAttribute("data-min-transfer") || "3" : "3");
+			body.append("max_transfers", wrapper ? wrapper.getAttribute("data-max-transfers") || "4" : "4");
+
+			var newUrl = form.action + (form.action.indexOf("?") === -1 ? "?" : "&") + "ovrp_from=" + encodeURIComponent(fromHidden.value) + "&ovrp_to=" + encodeURIComponent(toHidden.value) + "&ovrp_when=" + encodeURIComponent(whenInput ? whenInput.value : "");
+			try { window.history.pushState(null, "", newUrl); } catch(err) {}
+
+			fetch(ajaxUrl, { method: "POST", credentials: "same-origin", body: body })
+				.then(function(r){ return r.json(); })
+				.then(function(json){
+					if(resultsContainer){
+						if(json && json.success && json.data && json.data.html){
+							resultsContainer.innerHTML = json.data.html;
+							initCards();
+							bindPagination(wrapper);
+						} else {
+							resultsContainer.innerHTML = "<p class=\"ovrp-no-results\">" + escapeHtml(json && json.data && json.data.message ? json.data.message : "Geen geplande reis gevonden.") + "</p>";
+						}
+					}
+				})
+				.catch(function(){
+					if(resultsContainer){
+						resultsContainer.innerHTML = "<p class=\"ovrp-no-results\">Het opvragen van reisopties is mislukt of duurde te lang. Probeer het later opnieuw.</p>";
+					}
+				});
+		});
+	});
+
+	function bindPagination(wrapper){
+		if(!wrapper) return;
+		wrapper.querySelectorAll(".ovrp-result-nav a[data-page]").forEach(function(link){
+			link.addEventListener("click", function(e){
+				e.preventDefault();
+				var page = link.getAttribute("data-page");
+				var form = wrapper.querySelector(".ovrp-form");
+				if(!form) return;
+				var fromHidden = form.querySelector("[name=\"ovrp_from\"]");
+				var toHidden = form.querySelector("[name=\"ovrp_to\"]");
+				var whenInput = form.querySelector("[name=\"ovrp_when\"]");
+				var resultsContainer = wrapper.querySelector(".ovrp-results-container");
+
+				if(resultsContainer){
+					resultsContainer.innerHTML = "<div class=\"ovrp-loading\"><div class=\"ovrp-spinner\"></div><span>Volgende ritten ophalen...</span></div>";
+				}
+
+				var body = new FormData();
+				body.append("action", "ovrp_plan");
+				body.append("nonce", wrapper.getAttribute("data-plan-nonce") || "");
+				body.append("from", fromHidden.value);
+				body.append("to", toHidden.value);
+				body.append("when", whenInput ? whenInput.value : "");
+				body.append("limit", wrapper.getAttribute("data-limit") || "3");
+				body.append("page", page);
+
+				var pagedUrl = form.action + (form.action.indexOf("?") === -1 ? "?" : "&") + "ovrp_from=" + encodeURIComponent(fromHidden.value) + "&ovrp_to=" + encodeURIComponent(toHidden.value) + "&ovrp_when=" + encodeURIComponent(whenInput ? whenInput.value : "") + "&ovrp_page=" + encodeURIComponent(page);
+				try { window.history.pushState(null, "", pagedUrl); } catch(err) {}
+
+				fetch(ajaxUrl, { method: "POST", credentials: "same-origin", body: body })
+					.then(function(r){ return r.json(); })
+					.then(function(json){
+						if(resultsContainer && json && json.success && json.data && json.data.html){
+							resultsContainer.innerHTML = json.data.html;
+							initCards();
+							bindPagination(wrapper);
+						}
+					});
+			});
+		});
+	}
+
+	var modal;
+	function getModal(){
+		if(modal) return modal;
+		modal = document.createElement("div");
+		modal.className = "ovrp-modal";
+		modal.innerHTML = "<div class=\"ovrp-modal-panel\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Volledige reis\"><div class=\"ovrp-modal-head\"><div class=\"ovrp-modal-title\">Volledige reis</div><button type=\"button\" class=\"ovrp-modal-close\" aria-label=\"Sluit venster\">&times;</button></div><div class=\"ovrp-modal-content\"></div></div>";
+		document.body.appendChild(modal);
+		modal.querySelector(".ovrp-modal-close").addEventListener("click", closeModal);
+		modal.addEventListener("click", function(e){ if(e.target === modal) closeModal(); });
+		return modal;
+	}
+	function closeModal(){
+		if(modal) modal.classList.remove("is-open");
+	}
+
+	function initCards(){
+		document.querySelectorAll(".ovrp-card").forEach(function(card){
+			if(card.dataset.ovrpDetailReady === "1") return;
+			card.dataset.ovrpDetailReady = "1";
+			card.addEventListener("click", function(){
+				var detail = card.querySelector(".ovrp-mobile-detail");
+				if(!detail) return;
+				var activeModal = getModal();
+				var content = activeModal.querySelector(".ovrp-modal-content");
+				activeModal.classList.add("is-open");
+				activeModal.querySelector(".ovrp-modal-close").focus();
+
+				if(detail.dataset.ovrpLoaded === "1"){
+					content.innerHTML = detail.innerHTML;
+					return;
+				}
+				content.textContent = "Halteoverzicht laden...";
+				var body = new FormData();
+				body.append("action", "ovrp_route_details");
+				body.append("nonce", detail.getAttribute("data-nonce") || "");
+				body.append("itinerary", detail.getAttribute("data-itinerary") || "");
+
+				fetch(ajaxUrl, { method: "POST", credentials: "same-origin", body: body })
+					.then(function(r){ return r.json(); })
+					.then(function(json){
+						if(json && json.success && json.data && typeof json.data.html === "string"){
+							detail.innerHTML = json.data.html;
+							detail.dataset.ovrpLoaded = "1";
+							content.innerHTML = detail.innerHTML;
+						} else {
+							content.textContent = "Halteoverzicht kon niet worden geladen.";
+						}
+					})
+					.catch(function(err){ content.textContent = "Halteoverzicht kon niet worden geladen."; });
+			});
+			card.addEventListener("keydown", function(e){
+				if(e.key === "Enter" || e.key === " "){
+					e.preventDefault();
+					card.click();
+				}
+			});
+		});
+	}
+
+	initCards();
+	bindPagination(document.querySelector(".ovrp-wrapper"));
+	document.addEventListener("DOMContentLoaded", function(){
+		initCards();
+		bindPagination(document.querySelector(".ovrp-wrapper"));
+	});
+	document.addEventListener("keydown", function(e){ if(e.key === "Escape") closeModal(); });
+
+	function escapeHtml(val){
+		return (val || "").replace(/[&<>"]/g, function(c){
+			var map = {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}; map[String.fromCharCode(39)] = "&#039;"; return map[c];
+		});
+	}
+})();
+</script>';
+	}
 
 	private static function enqueue_frontend_style() {
 		wp_register_style(self::FRONTEND_STYLE, false, array(), self::VERSION);
 		wp_enqueue_style(self::FRONTEND_STYLE);
 		wp_add_inline_style(
 			self::FRONTEND_STYLE,
-			'.ovrp-wrapper{max-width:100%;color:#861121}
+			'.ovrp-wrapper{max-width:100%;color:#861121;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
 			.ovrp-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin:0 0 22px}
 			.ovrp-form label,.ovrp-search-field{display:flex;flex-direction:column;gap:5px;font-weight:700;font-size:14px}
 			.ovrp-search-field{position:relative}
-			.ovrp-form select,.ovrp-form input{min-width:240px;max-width:100%;padding:9px 10px;border:1px solid rgba(134,17,33,.24);border-radius:8px;background:#fff;color:#471018}
-			.ovrp-form button{padding:10px 18px;border:0;border-radius:999px;background:#861121;color:#fff;font-weight:700;cursor:pointer}
-			.ovrp-suggestions{position:absolute;z-index:10;left:0;right:0;top:100%;margin-top:4px;border:1px solid rgba(134,17,33,.18);border-radius:12px;background:#fff;box-shadow:0 12px 30px rgba(40,10,15,.16);overflow:hidden}
-			.ovrp-suggestions button{display:block;width:100%;padding:10px 12px;border:0;border-bottom:1px solid rgba(134,17,33,.08);border-radius:0;background:#fff;color:#471018;text-align:left;cursor:pointer}
-			.ovrp-suggestions button.is-active,.ovrp-suggestions button:hover,.ovrp-suggestions button:focus{background:rgba(134,17,33,.07);outline:none}
+			.ovrp-form select,.ovrp-form input{min-width:240px;max-width:100%;padding:10px 12px;border:1px solid rgba(134,17,33,.24);border-radius:10px;background:#fff;color:#471018;font-size:14px;box-sizing:border-box}
+			.ovrp-when-row{display:flex;gap:6px;align-items:center}
+			.ovrp-when-row input{flex:1;min-width:180px}
+			.ovrp-now-btn{padding:10px 14px;border:1px solid rgba(134,17,33,.24);border-radius:10px;background:#fff;color:#861121;font-weight:700;font-size:13px;cursor:pointer;min-height:42px;box-sizing:border-box;transition:all .15s ease}
+			.ovrp-now-btn:hover{background:rgba(134,17,33,.08);border-color:#861121}
+			.ovrp-form select:focus,.ovrp-form input:focus{border-color:#861121;outline:2px solid rgba(134,17,33,.2)}
+			.ovrp-swap-btn{width:40px;height:40px;border-radius:50%;border:1px solid rgba(134,17,33,.25);background:#fff;color:#861121;font-size:18px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;margin-bottom:2px;transition:all .15s ease}
+			.ovrp-swap-btn:hover{background:rgba(134,17,33,.08);transform:rotate(180deg)}
+			.ovrp-submit-btn{padding:10px 22px;border:0;border-radius:999px;background:#861121;color:#fff;font-weight:700;font-size:14px;cursor:pointer;min-height:42px;box-shadow:0 4px 12px rgba(134,17,33,.25);transition:background .15s ease}
+			.ovrp-submit-btn:hover{background:#6e0d1a}
+			.ovrp-suggestions{position:absolute;z-index:100;left:0;right:0;top:100%;margin-top:5px;border:1px solid rgba(134,17,33,.18);border-radius:12px;background:#fff;box-shadow:0 12px 30px rgba(40,10,15,.16);overflow:hidden}
+			.ovrp-suggestions button{display:block;width:100%;padding:10px 12px;border:0;border-bottom:1px solid rgba(134,17,33,.08);border-radius:0;background:#fff;color:#471018;text-align:left;cursor:pointer;box-sizing:border-box}
+			.ovrp-suggestions button.is-active,.ovrp-suggestions button:hover,.ovrp-suggestions button:focus{background:rgba(134,17,33,.08);outline:none}
 			.ovrp-suggestions strong{display:block;font-size:14px}
-			.ovrp-suggestions span{display:block;margin-top:2px;font-size:12px;opacity:.72}
-			.ovrp-note{font-size:13px;opacity:.78}
-			.ovrp-result-nav{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:10px 0 14px}
-			.ovrp-result-nav a{display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:7px 13px;border-radius:999px;background:rgba(134,17,33,.09);color:#861121;text-decoration:none;font-weight:700}
-			.ovrp-result-nav a:hover,.ovrp-result-nav a:focus{background:rgba(134,17,33,.15)}
-			.ovrp-card{border:1px solid rgba(134,17,33,.14);border-radius:14px;background:#fff;box-shadow:0 5px 18px rgba(0,0,0,.06);padding:11px 12px;margin:0 0 12px;cursor:pointer}
-			.ovrp-card:focus{outline:2px solid rgba(134,17,33,.35);outline-offset:2px}
-			.ovrp-card-head{display:flex;align-items:center;gap:9px;margin:0 0 8px;font-size:14px;color:#861121;font-weight:700}
+			.ovrp-suggestions span{display:block;margin-top:2px;font-size:12px;opacity:.75}
+			.ovrp-note{font-size:13px;opacity:.78;margin-bottom:10px}
+			.ovrp-result-nav{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:12px 0 16px}
+			.ovrp-result-nav a{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:8px 16px;border-radius:999px;background:rgba(134,17,33,.09);color:#861121;text-decoration:none;font-weight:700;font-size:13px;transition:background .15s ease}
+			.ovrp-result-nav a:hover{background:rgba(134,17,33,.16)}
+			.ovrp-card{border:1px solid rgba(134,17,33,.15);border-radius:14px;background:#fff;box-shadow:0 4px 16px rgba(0,0,0,.06);padding:14px 16px;margin:0 0 14px;cursor:pointer;transition:transform .15s ease,box-shadow .15s ease}
+			.ovrp-card:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.1)}
+			.ovrp-card:focus{outline:2px solid rgba(134,17,33,.4);outline-offset:2px}
+			.ovrp-card-head{display:flex;align-items:center;gap:10px;margin:0 0 8px;font-size:15px;color:#861121;font-weight:700}
 			.ovrp-card-trip{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-			.ovrp-card-action{margin-left:auto;font-size:11px;line-height:1;color:#861121;opacity:.72}
-			.ovrp-card-meta{font-size:12px;line-height:1.35;color:#861121;opacity:.72;margin:0 0 4px}
-			.ovrp-mobile-badge{width:30px;height:30px;min-width:30px;border-radius:999px;background:#861121;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;line-height:1;font-weight:700}
-			.ovrp-mobile-stop-row{display:flex;justify-content:space-between;gap:12px;border-top:1px solid rgba(134,17,33,.1);padding:7px 0;font-size:13px;line-height:1.25;color:#861121}
+			.ovrp-card-action{margin-left:auto;font-size:12px;line-height:1;color:#861121;opacity:.75;text-decoration:underline}
+			.ovrp-card-meta{font-size:13px;line-height:1.35;color:#861121;opacity:.8;margin:0 0 8px}
+			.ovrp-rt-badge{font-weight:700;color:#c2410c}
+			.ovrp-mobile-badge{width:32px;height:32px;min-width:32px;border-radius:50%;background:#861121;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;line-height:1;font-weight:700}
+			.ovrp-mobile-card-stops{border-top:1px solid rgba(134,17,33,.1);padding-top:8px}
+			.ovrp-mobile-stop-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;border-top:1px solid rgba(134,17,33,.08);padding:8px 0;font-size:13px;line-height:1.3;color:#861121}
 			.ovrp-mobile-stop-row:first-child{border-top:0}
 			.ovrp-mobile-stop-row strong{font-weight:700;font-size:13px;white-space:nowrap}
-			.ovrp-mobile-stop-row small{display:block;margin-top:2px;opacity:.72}
-			.ovrp-leg-notice{font-size:12px;opacity:.88;color:#b45309;margin-top:4px;padding-left:34px;white-space:normal;}
-			.ovrp-transfer{border-top:1px solid rgba(134,17,33,.1);padding:7px 0;font-size:13px;opacity:.78}
-			.ovrp-badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 8px;border-radius:999px;background:rgba(134,17,33,.09);font-weight:700}
+			.ovrp-mobile-stop-row small{display:block;margin-top:2px;opacity:.75}
+			.ovrp-leg-notice{font-size:12px;opacity:.9;color:#b45309;margin-top:4px;padding-left:34px;white-space:normal}
+			.ovrp-transfer{border-top:1px solid rgba(134,17,33,.08);padding:6px 0;font-size:12px;font-weight:600;opacity:.8;color:#5c101c}
+			.ovrp-badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 10px;border-radius:999px;background:rgba(134,17,33,.09);font-weight:700;font-size:12px}
+			.ovrp-loading{display:flex;align-items:center;gap:12px;padding:24px 0;font-size:14px;font-weight:600}
+			.ovrp-spinner{width:22px;height:22px;border:3px solid rgba(134,17,33,.2);border-top-color:#861121;border-radius:50%;animation:ovrp-spin .7s linear infinite}
+			@keyframes ovrp-spin{to{transform:rotate(360deg)}}
+			.ovrp-no-results{padding:16px 0;font-size:14px;color:#861121}
 			.ovrp-mobile-detail{display:none}
-			.ovrp-modal{position:fixed;inset:0;z-index:99999;display:none;align-items:flex-end;justify-content:center;background:rgba(20,12,14,.52);padding:18px;box-sizing:border-box}
+			.ovrp-modal{position:fixed;inset:0;z-index:99999;display:none;align-items:flex-end;justify-content:center;background:rgba(20,12,14,.55);padding:18px;box-sizing:border-box}
 			.ovrp-modal.is-open{display:flex}
-			.ovrp-modal-panel{width:100%;max-width:540px;max-height:84vh;overflow:auto;background:#fff;border-radius:18px;box-shadow:0 18px 60px rgba(0,0,0,.28);padding:16px;color:#861121;box-sizing:border-box}
-			.ovrp-modal-head{display:flex;align-items:center;gap:12px;margin:0 0 10px}
-			.ovrp-modal-title{font-weight:700;font-size:16px;line-height:1.25;color:#861121;margin-right:auto}
-			.ovrp-modal-close{width:34px;height:34px;border:0;border-radius:999px;background:#861121;color:#fff;font-size:22px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
-			.ovrp-mobile-detail-title{font-weight:700;font-size:15px;line-height:1.3;color:#861121;margin:10px 0 8px}
+			.ovrp-modal-panel{width:100%;max-width:540px;max-height:85vh;overflow:auto;background:#fff;border-radius:18px;box-shadow:0 18px 60px rgba(0,0,0,.3);padding:18px;color:#861121;box-sizing:border-box}
+			.ovrp-modal-head{display:flex;align-items:center;gap:12px;margin:0 0 12px}
+			.ovrp-modal-title{font-weight:700;font-size:17px;line-height:1.25;color:#861121;margin-right:auto}
+			.ovrp-modal-close{width:36px;height:36px;border:0;border-radius:50%;background:#861121;color:#fff;font-size:20px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+			.ovrp-mobile-detail-title{font-weight:700;font-size:15px;line-height:1.3;color:#861121;margin:12px 0 8px}
 			.ovrp-mobile-detail-title:first-child{margin-top:0}
-			.ovrp-mobile-detail-notice{font-size:12px;opacity:.88;color:#b45309;margin:4px 0 10px;padding:6px 10px;background:rgba(180,83,9,.06);border-radius:6px;border-left:3px solid #b45309;white-space:normal;}
-			.ovrp-mobile-detail-row{display:flex;justify-content:space-between;gap:14px;border-top:1px solid rgba(134,17,33,.11);padding:8px 0;font-size:13px;line-height:1.25;color:#861121}
+			.ovrp-mobile-detail-notice{font-size:12px;opacity:.9;color:#b45309;margin:4px 0 10px;padding:6px 10px;background:rgba(180,83,9,.08);border-radius:6px;border-left:3px solid #b45309}
+			.ovrp-mobile-detail-row{display:flex;justify-content:space-between;gap:14px;border-top:1px solid rgba(134,17,33,.1);padding:8px 0;font-size:13px;line-height:1.25;color:#861121}
 			.ovrp-mobile-detail-row strong{font-weight:700;white-space:nowrap}
-			.ovrp-mobile-detail-row small{display:block;margin-top:2px;font-size:12px;opacity:.72}
-			.ovrp-mobile-detail-transfer{background:rgba(134,17,33,.045);padding-left:8px;padding-right:8px}
-			@media (max-width:700px){.ovrp-form{display:block}.ovrp-form label,.ovrp-search-field{margin-bottom:12px}.ovrp-form select,.ovrp-form input,.ovrp-form button{width:100%;min-width:0}}
+			.ovrp-mobile-detail-row small{display:block;margin-top:2px;font-size:12px;opacity:.75}
+			.ovrp-mobile-detail-transfer{background:rgba(134,17,33,.05);padding-left:8px;padding-right:8px;border-radius:6px}
 			.ovrp-amenities{display:inline-flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 			.ovrp-amenity{position:relative;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;min-width:24px;border-radius:50%;background:#861121;padding:5px;box-sizing:border-box;cursor:help;transition:all .2s ease}
 			.ovrp-amenity:hover{transform:translateY(-2px);box-shadow:0 4px 10px rgba(134,17,33,.3)}
 			.ovrp-amenity svg{display:block;width:100%;height:100%}
 			.ovrp-detail-amenities{margin-bottom:10px}
 			.ovrp-detail-amenities .ovrp-amenity{width:28px;height:28px;min-width:28px;padding:6px}
-			.ovrp-amenity::after{content:attr(data-title);position:absolute;bottom:125%;left:50%;transform:translateX(-50%) scale(.85);background:#2b0b10;color:#fff;padding:5px 9px;border-radius:6px;font-size:11px;font-weight:700;white-space:nowrap;opacity:0;pointer-events:none;transition:all .2s cubic-bezier(.175,.885,.32,1.275);z-index:100;box-shadow:0 5px 15px rgba(0,0,0,.15)}
-			.ovrp-amenity:hover::after{opacity:1;transform:translateX(-50%) scale(1)}'
+			.ovrp-amenity::after{content:attr(data-title);position:absolute;bottom:125%;left:50%;transform:translateX(-50%) scale(.85);background:#2b0b10;color:#fff;padding:5px 9px;border-radius:6px;font-size:11px;font-weight:700;white-space:nowrap;opacity:0;pointer-events:none;transition:all .2s ease;z-index:100;box-shadow:0 5px 15px rgba(0,0,0,.2)}
+			.ovrp-amenity:hover::after{opacity:1;transform:translateX(-50%) scale(1)}
+			@media (max-width:700px){
+				.ovrp-form{display:block}
+				.ovrp-form label,.ovrp-search-field{margin-bottom:12px}
+				.ovrp-form select,.ovrp-form input,.ovrp-submit-btn{width:100%;min-width:0}
+				.ovrp-swap-btn{margin:0 auto 12px;display:flex}
+			}'
 		);
+	}
+
+	/**
+	 * Ruim oude ovrp-transients uit wp_options in kleine batches op.
+	 */
+	public static function maybe_cleanup_legacy_db_transients() {
+		if (get_option('ovrp_legacy_transients_cleaned_v1') === '1') {
+			return;
+		}
+		global $wpdb;
+		$like_val = $wpdb->esc_like('_transient_ovrp_') . '%';
+		$like_timeout = $wpdb->esc_like('_transient_timeout_ovrp_') . '%';
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s LIMIT 1000",
+				$like_val,
+				$like_timeout
+			)
+		);
+		if ($deleted === 0) {
+			update_option('ovrp_legacy_transients_cleaned_v1', '1', false);
+		}
+	}
+
+	private static function get_cache_dir() {
+		static $resolved = null;
+		if ($resolved !== null) {
+			return $resolved;
+		}
+		$candidates = array();
+		if (defined('WP_CONTENT_DIR')) {
+			$candidates[] = rtrim(WP_CONTENT_DIR, '/\\') . '/cache/ovalino/ovrp';
+		}
+		if (function_exists('get_temp_dir')) {
+			$candidates[] = rtrim(get_temp_dir(), '/\\') . '/ovalino-cache/ovrp';
+		}
+		foreach ($candidates as $dir) {
+			if (!is_dir($dir)) {
+				wp_mkdir_p($dir);
+			}
+			if (is_dir($dir) && is_writable($dir)) {
+				$parent = dirname($dir);
+				if (is_dir($parent) && is_writable($parent)) {
+					if (!file_exists($parent . '/.htaccess')) {
+						@file_put_contents($parent . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+					}
+					if (!file_exists($parent . '/index.php')) {
+						@file_put_contents($parent . '/index.php', "<?php\n// Silence is golden.\n");
+					}
+				}
+				if (!file_exists($dir . '/index.php')) {
+					@file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n");
+				}
+				$resolved = $dir;
+				return $resolved;
+			}
+		}
+		$resolved = '';
+		return $resolved;
+	}
+
+	private static function cache_get($key) {
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_get($key, 'ovalino_ovrp');
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		if (!is_file($file)) {
+			return false;
+		}
+		$raw = @file_get_contents($file);
+		if (!is_string($raw) || $raw === '') {
+			return false;
+		}
+		$payload = json_decode($raw, true);
+		if (!is_array($payload) || !array_key_exists('expires', $payload) || !array_key_exists('data', $payload)) {
+			@unlink($file);
+			return false;
+		}
+		$expires = (int) $payload['expires'];
+		if ($expires > 0 && $expires < time()) {
+			@unlink($file);
+			return false;
+		}
+		return $payload['data'];
+	}
+
+	private static function cache_set($key, $value, $ttl) {
+		$ttl = max(1, (int) $ttl);
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_set($key, $value, 'ovalino_ovrp', $ttl);
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+		$json = wp_json_encode(
+			array(
+				'expires' => time() + $ttl,
+				'data' => $value,
+			),
+			$flags
+		);
+		if (!is_string($json) || $json === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		$tmp = $file . '.' . uniqid('', true) . '.tmp';
+		$ok = (@file_put_contents($tmp, $json, LOCK_EX) !== false);
+		if ($ok) {
+			if (!@rename($tmp, $file)) {
+				@unlink($tmp);
+				$ok = (@file_put_contents($file, $json, LOCK_EX) !== false);
+			}
+		} else {
+			@unlink($tmp);
+		}
+		self::maybe_gc_cache_dir($dir);
+		return $ok;
+	}
+
+	private static function cache_delete($key) {
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			wp_cache_delete($key, 'ovalino_ovrp');
+		}
+		$dir = self::get_cache_dir();
+		if ($dir !== '') {
+			$file = $dir . '/' . md5((string) $key) . '.json';
+			if (is_file($file)) {
+				@unlink($file);
+			}
+		}
+	}
+
+	private static function maybe_gc_cache_dir($dir) {
+		$marker = $dir . '/.gc_last';
+		$now = time();
+		if (is_file($marker) && ($now - (int) @filemtime($marker)) < 300) {
+			return;
+		}
+		@touch($marker);
+		$files = @glob($dir . '/*.json');
+		if (!is_array($files)) {
+			return;
+		}
+		foreach ($files as $file) {
+			$fh = @fopen($file, 'rb');
+			if (!$fh) {
+				continue;
+			}
+			$head = @fread($fh, 48);
+			@fclose($fh);
+			if (is_string($head) && preg_match('/^\{"expires":(\d+)/', $head, $matches)) {
+				$expires = (int) $matches[1];
+				if ($expires > 0 && $expires < $now) {
+					@unlink($file);
+				}
+			} else {
+				$mtime = @filemtime($file);
+				if ($mtime && ($now - $mtime) > DAY_IN_SECONDS) {
+					@unlink($file);
+				}
+			}
+		}
 	}
 }
 
+require_once __DIR__ . '/class-ovrp-vps-sync.php';
+OV_Reisplanner_VPS_Sync::init();
 OV_Reisplanner::init();

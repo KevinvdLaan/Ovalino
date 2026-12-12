@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Ovalino Map
  * Description: Interactieve kaart met alle haltes en treinstations voor Ovalino.
- * Version: 1.3
+ * Version: 1.5.10
  * Author: Kevin van der Laan
  * License: GPL-2.0-or-later
  * Requires Plugins: ov-halte-importer, ov-trein-dienstregeling
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
 }
 
 class Ovalino_Map {
-	const VERSION = '1.3';
+	const VERSION = '1.5.10';
 	const FRONTEND_STYLE = 'ovalino-map-style';
 	const FRONTEND_SCRIPT = 'ovalino-map-script';
 
@@ -21,6 +21,13 @@ class Ovalino_Map {
 		add_shortcode('ov_reisplanner_map', array(__CLASS__, 'render_map_shortcode'));
 		add_action('wp_ajax_ovrp_get_stops', array(__CLASS__, 'ajax_get_stops'));
 		add_action('wp_ajax_nopriv_ovrp_get_stops', array(__CLASS__, 'ajax_get_stops'));
+		add_action('wp_ajax_ovrp_get_departures', array(__CLASS__, 'ajax_get_departures'));
+		add_action('wp_ajax_nopriv_ovrp_get_departures', array(__CLASS__, 'ajax_get_departures'));
+		add_action('wp_ajax_ovrp_get_routes', array(__CLASS__, 'ajax_get_routes'));
+		add_action('wp_ajax_nopriv_ovrp_get_routes', array(__CLASS__, 'ajax_get_routes'));
+		add_action('wp_ajax_ovrp_get_train_route', array(__CLASS__, 'ajax_get_train_route'));
+		add_action('wp_ajax_nopriv_ovrp_get_train_route', array(__CLASS__, 'ajax_get_train_route'));
+		add_action('admin_init', array(__CLASS__, 'maybe_cleanup_legacy_db_transients'));
 	}
 
 	private static function table($prefix, $suffix) {
@@ -125,14 +132,21 @@ class Ovalino_Map {
 	}
 
 	public static function render_map_shortcode($atts) {
+		$raw_atts = is_array($atts) ? $atts : array();
+		$has_custom_view = (
+			(isset($raw_atts['center_lat']) && trim((string) $raw_atts['center_lat']) !== '') ||
+			(isset($raw_atts['center_lon']) && trim((string) $raw_atts['center_lon']) !== '') ||
+			(isset($raw_atts['zoom']) && trim((string) $raw_atts['zoom']) !== '')
+		);
+
 		$atts = shortcode_atts(
 			array(
-				'center_lat' => '53.2197',
-				'center_lon' => '6.5620',
-				'zoom'       => '15',
+				'center_lat' => '53.0800',
+				'center_lon' => '6.6700',
+				'zoom'       => '8',
 				'height'     => '600px',
 			),
-			$atts,
+			$raw_atts,
 			'ov_reisplanner_map'
 		);
 
@@ -146,11 +160,21 @@ class Ovalino_Map {
 		if (!is_array($hidden_boat_lines)) {
 			$hidden_boat_lines = array();
 		}
+		$popup_bus_types = array('Q-link', 'Qliner', 'Buurtbus', 'Nachtbus', 'Belbus', 'Cityline', 'FlexRRReis', 'BuurtRRReis');
+		$line_types = get_option('ovld_line_types', array());
+		if (!is_array($line_types)) {
+			$line_types = array();
+		}
+		$line_types = array_filter($line_types, function ($bus_type) use ($popup_bus_types) {
+			return in_array($bus_type, $popup_bus_types, true);
+		});
 
 		$config = array(
 			'centerLat'       => (float) $atts['center_lat'],
 			'centerLon'       => (float) $atts['center_lon'],
 			'defaultZoom'     => (int) $atts['zoom'],
+			'defaultBounds'   => array(array(52.61, 6.11), array(53.55, 7.23)),
+			'hasCustomView'   => $has_custom_view,
 			'ajaxUrl'         => admin_url('admin-ajax.php'),
 			'scheduleBaseUrl' => home_url('/'),
 			'lineScheduleUrl' => self::get_line_schedule_page_url(),
@@ -158,6 +182,7 @@ class Ovalino_Map {
 			'trainScheduleUrl' => self::get_train_schedule_page_url(),
 			'hiddenLines'     => $hidden_lines,
 			'hiddenBoatLines' => $hidden_boat_lines,
+			'lineTypes'       => $line_types,
 		);
 
 		$config_js = '<script type="text/javascript">window.ovrepMapConfig = ' . json_encode($config) . ';</script>';
@@ -172,7 +197,7 @@ class Ovalino_Map {
 		$south = isset($_GET['south']) ? (float) $_GET['south'] : 0;
 		$east  = isset($_GET['east'])  ? (float) $_GET['east']  : 0;
 		$west  = isset($_GET['west'])  ? (float) $_GET['west']  : 0;
-		$zoom  = isset($_GET['zoom'])  ? (int) $_GET['zoom']    : 9;
+		$zoom  = isset($_GET['zoom'])  ? (int) $_GET['zoom']    : 8;
  
 		$hidden_lines = get_option('ovld_hidden_lines', array());
 		if (!is_array($hidden_lines)) {
@@ -193,36 +218,25 @@ class Ovalino_Map {
 			$hidden_directions = array();
 		}
 		$hidden_directions = array_values(array_filter(array_map('trim', $hidden_directions), 'strlen'));
+		$hidden_schedule_directions = get_option('ovtd_hidden_schedule_directions', array());
+		if (!is_array($hidden_schedule_directions)) {
+			$hidden_schedule_directions = array();
+		}
+		$hidden_directions = array_values(array_unique(array_merge(
+			$hidden_directions,
+			array_values(array_filter(array_map('trim', $hidden_schedule_directions), 'strlen'))
+		)));
 		sort($hidden_directions);
 
-		$cache_key = 'ovmap_stops_v18_' . md5($north . $south . $east . $west . $zoom . '|' . implode(',', $hidden_lines) . '|' . implode(',', $hidden_boat_lines) . '|' . implode(',', $hidden_directions));
-		$cached_results = get_transient($cache_key);
+		$cache_key = 'ovmap_stops_v23_' . md5($north . $south . $east . $west . $zoom . '|' . implode(',', $hidden_lines) . '|' . implode(',', $hidden_boat_lines) . '|' . implode(',', $hidden_directions));
+		$cached_results = self::cache_get($cache_key);
 		if ($cached_results !== false) {
 			wp_send_json_success($cached_results);
 		}
 
 		$stops = array();
-		$all_quay_codes = array();
-
-		$now = time();
-		$two_hours_later = $now + (2 * HOUR_IN_SECONDS);
-
-		// Bepaal alle unieke OV-service dagen en kalenderdagen binnen het geplande 2-uurs venster
-		$timezone = wp_timezone();
-		$dt_now = new DateTimeImmutable('@' . $now);
-		$dt_now = $dt_now->setTimezone($timezone);
-		$dt_later = new DateTimeImmutable('@' . $two_hours_later);
-		$dt_later = $dt_later->setTimezone($timezone);
-
-		$service_dates = array_unique(array(
-			self::get_service_date_for_timestamp($now),
-			self::get_service_date_for_timestamp($two_hours_later),
-			$dt_now->format('Y-m-d'),
-			$dt_later->format('Y-m-d')
-		));
 
 		// Behoud de huidige actuele OV-dag uitsluitend voor de paginalinks
-		$current_service_date = self::get_current_service_date_string();
 		$link_map = self::get_stop_page_links();
 
 		// 1. Bus & Boat Stops
@@ -289,8 +303,6 @@ class Ovalino_Map {
 					}
 				}
 
-				$all_quay_codes[] = $row['quay_code'];
-				
 				$platform_label = '';
 				$stop_name = !empty($row['stop_name']) ? trim($row['stop_name']) : '';
 				
@@ -337,20 +349,10 @@ class Ovalino_Map {
 			}
 		}
 
-		if ($zoom >= 13 && !empty($all_quay_codes)) {
-			$departures_by_quay = self::get_batch_departures($all_quay_codes, $now, $two_hours_later, $service_dates, $hidden_lines, $hidden_boat_lines);
-			foreach ($stops as &$stop) {
-				if (($stop['type'] === 'bus' || $stop['type'] === 'boat') && isset($departures_by_quay[$stop['code']])) {
-					$stop['departures'] = $departures_by_quay[$stop['code']];
-				}
-			}
-			unset($stop);
-		}
-
 		// 2. Train Stations
 		if ($wpdb->get_var("SHOW TABLES LIKE '" . self::table('ovtd', 'stations') . "'")) {
 			$stations_cache_key = 'ovmap_stations_wgs84_v3';
-			$stations_wgs84 = get_transient($stations_cache_key);
+			$stations_wgs84 = self::cache_get($stations_cache_key);
 
 			if ($stations_wgs84 === false) {
 				$stations_wgs84 = array();
@@ -365,17 +367,22 @@ class Ovalino_Map {
 						'attributes' => isset($s['attributes']) ? $s['attributes'] : '',
 					);
 				}
-				set_transient($stations_cache_key, $stations_wgs84, DAY_IN_SECONDS);
+				self::cache_set($stations_cache_key, $stations_wgs84, DAY_IN_SECONDS);
 			}
 
-			$train_departures_by_station = array();
-			if ($zoom >= 13) {
-				$train_departures_by_station = self::get_batch_train_departures(array_column($stations_wgs84, 'code'), $now, $two_hours_later, $service_dates, $hidden_directions);
-			}
-
+			$visible_stations = array();
+			$visible_station_codes = array();
 			foreach ($stations_wgs84 as $s) {
 				if ($s['lat'] >= $south && $s['lat'] <= $north && $s['lon'] >= $west && $s['lon'] <= $east) {
-					$directions = self::get_train_directions($s['code']);
+					$visible_stations[] = $s;
+					$visible_station_codes[] = $s['code'];
+				}
+			}
+			$train_directions_by_station = self::get_train_directions_for_stations($visible_station_codes, $hidden_directions);
+
+			foreach ($visible_stations as $s) {
+					$station_key = strtolower(trim((string) $s['code']));
+					$directions = isset($train_directions_by_station[$station_key]) ? $train_directions_by_station[$station_key] : array();
 					if (empty($directions)) continue;
 
 					// Bushaltes tonen alleen het lijnnummer in de bol, want dat
@@ -422,7 +429,7 @@ class Ovalino_Map {
 						continue;
 					}
 
-					$departures = isset($train_departures_by_station[$s['code']]) ? $train_departures_by_station[$s['code']] : array();
+					$departures = array();
 					$station_code = strtolower($s['code']);
 					$departures_url = isset($link_map['station'][$station_code]) ? $link_map['station'][$station_code] : '';
 					$station_attributes = array_map('trim', explode(',', (string) $s['attributes']));
@@ -439,7 +446,6 @@ class Ovalino_Map {
 						'departures' => $departures,
 						'departures_url' => $departures_url,
 					);
-				}
 			}
 		}
 
@@ -447,8 +453,680 @@ class Ovalino_Map {
 			$stops = array_slice($stops, 0, 5000);
 		}
 
-		set_transient($cache_key, $stops, 2 * MINUTE_IN_SECONDS);
+		self::cache_set($cache_key, $stops, 2 * MINUTE_IN_SECONDS);
 		wp_send_json_success($stops);
+	}
+
+	public static function ajax_get_departures() {
+		$stop_type = isset($_GET['stop_type']) ? sanitize_key(wp_unslash($_GET['stop_type'])) : '';
+		$stop_code = isset($_GET['stop_code']) ? sanitize_text_field(wp_unslash($_GET['stop_code'])) : '';
+		if (!in_array($stop_type, array('bus', 'boat', 'train'), true) || $stop_code === '') {
+			wp_send_json_error(array('message' => 'Ongeldige halteaanvraag.'), 400);
+		}
+
+		$now = time();
+		$two_hours_later = $now + (2 * HOUR_IN_SECONDS);
+		$hidden_lines = self::normalize_hidden_values(get_option('ovld_hidden_lines', array()));
+		$hidden_boat_lines = self::normalize_hidden_values(get_option('ovbo_hidden_lines', array()));
+		$bus_import = get_option('ovhi_import_info', array());
+		$train_import = get_option('ovtd_import_info', array());
+		$cache_key = 'ovmap_popup_departures_v1_' . md5(implode('|', array(
+			$stop_type,
+			$stop_code,
+			self::get_service_date_for_timestamp($now),
+			isset($bus_import['imported_at']) ? $bus_import['imported_at'] : '',
+			isset($train_import['imported_at']) ? $train_import['imported_at'] : '',
+			(string) get_option('ovhi_live_delay_last_sync', ''),
+			implode(',', $hidden_lines),
+			implode(',', $hidden_boat_lines),
+		)));
+		$cached_departures = self::cache_get($cache_key);
+		if (is_array($cached_departures)) {
+			wp_send_json_success($cached_departures);
+		}
+
+		if ($stop_type === 'train') {
+			if (!class_exists('OV_Trein_Dienstregeling')
+				|| !is_callable(array('OV_Trein_Dienstregeling', 'find_next_departures_at_station'))) {
+				wp_send_json_error(array('message' => 'Treinvertrektijden zijn niet beschikbaar.'), 503);
+			}
+			$departures = self::get_train_popup_departures($stop_code, $now, $two_hours_later);
+		} else {
+			$timezone = wp_timezone();
+			$dt_now = (new DateTimeImmutable('@' . $now))->setTimezone($timezone);
+			$dt_later = (new DateTimeImmutable('@' . $two_hours_later))->setTimezone($timezone);
+			$service_dates = array_unique(array(
+				self::get_service_date_for_timestamp($now),
+				self::get_service_date_for_timestamp($two_hours_later),
+				$dt_now->format('Y-m-d'),
+				$dt_later->format('Y-m-d'),
+			));
+			$departures_by_quay = self::get_batch_departures(
+				array($stop_code),
+				$now,
+				$two_hours_later,
+				$service_dates,
+				$hidden_lines,
+				$hidden_boat_lines
+			);
+			$departures = isset($departures_by_quay[$stop_code]) ? $departures_by_quay[$stop_code] : array();
+		}
+
+		self::cache_set($cache_key, $departures, 30);
+		wp_send_json_success($departures);
+	}
+
+	private static function get_train_popup_departures($station_code, $now, $two_hours_later) {
+		$live_train_items = OV_Trein_Dienstregeling::find_next_departures_at_station(
+			$station_code,
+			200,
+			self::get_train_schedule_page_url()
+		);
+		$departures = array();
+		foreach ($live_train_items as $live_item) {
+			if (empty($live_item['popup_departure'])) {
+				continue;
+			}
+			$live_departure = $live_item['popup_departure'];
+			$departure_timestamp = isset($live_departure['timestamp']) ? (int) $live_departure['timestamp'] : 0;
+			if ($departure_timestamp >= $now && $departure_timestamp <= $two_hours_later) {
+				$departures[] = $live_departure;
+			}
+		}
+		usort($departures, function ($a, $b) {
+			$a_time = isset($a['timestamp']) ? (int) $a['timestamp'] : 0;
+			$b_time = isset($b['timestamp']) ? (int) $b['timestamp'] : 0;
+			return $a_time <=> $b_time;
+		});
+		$next_departure_per_connection = array();
+		foreach ($departures as $departure) {
+			$connection_ref = isset($departure['lineRef']) ? trim((string) $departure['lineRef']) : '';
+			if ($connection_ref === '') {
+				$connection_ref = (isset($departure['line']) ? (string) $departure['line'] : '') . '|' . (isset($departure['destination']) ? (string) $departure['destination'] : '');
+			}
+			if (!isset($next_departure_per_connection[$connection_ref])) {
+				$next_departure_per_connection[$connection_ref] = $departure;
+			}
+		}
+		$departures = array_values($next_departure_per_connection);
+		if (count($departures) > 8) {
+			$thirty_minutes_later = $now + (30 * MINUTE_IN_SECONDS);
+			$departures = array_values(array_filter($departures, function ($departure) use ($now, $thirty_minutes_later) {
+				$departure_timestamp = isset($departure['timestamp']) ? (int) $departure['timestamp'] : 0;
+				return $departure_timestamp >= $now && $departure_timestamp <= $thirty_minutes_later;
+			}));
+		}
+		return $departures;
+	}
+
+	public static function ajax_get_routes() {
+		global $wpdb;
+
+		$north = isset($_GET['north']) ? (float) $_GET['north'] : 0;
+		$south = isset($_GET['south']) ? (float) $_GET['south'] : 0;
+		$east = isset($_GET['east']) ? (float) $_GET['east'] : 0;
+		$west = isset($_GET['west']) ? (float) $_GET['west'] : 0;
+		if ($north < $south || $north > 90 || $south < -90 || $east < -180 || $east > 180 || $west < -180 || $west > 180 || $east < $west) {
+			wp_send_json_error(array('message' => 'Ongeldige kaartgrenzen.'), 400);
+		}
+
+		$hidden_lines = self::normalize_hidden_values(get_option('ovld_hidden_lines', array()));
+		$hidden_boat_lines = self::normalize_hidden_values(get_option('ovbo_hidden_lines', array()));
+		$hidden_directions = self::normalize_hidden_values(get_option('ovtd_hidden_directions', array()));
+		$hidden_schedule_directions = self::normalize_hidden_values(get_option('ovtd_hidden_schedule_directions', array()));
+
+		$bus_import = get_option('ovhi_import_info', array());
+		$train_import = get_option('ovtd_import_info', array());
+		$cache_key = 'ovmap_routes_v8_' . md5(implode('|', array(
+			$north,
+			$south,
+			$east,
+			$west,
+			implode(',', $hidden_lines),
+			implode(',', $hidden_boat_lines),
+			implode(',', $hidden_directions),
+			implode(',', $hidden_schedule_directions),
+			isset($bus_import['imported_at']) ? $bus_import['imported_at'] : '',
+			isset($train_import['imported_at']) ? $train_import['imported_at'] : '',
+			self::get_train_service_date_string(),
+		)));
+		$cached_routes = self::cache_get($cache_key);
+		if (is_array($cached_routes)) {
+			wp_send_json_success($cached_routes);
+		}
+
+		$routes = array();
+		$shape_table = self::table('ovhi', 'route_shapes');
+		if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($shape_table))) === $shape_table) {
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT rs.route_ref, rs.line_ref, rs.direction_type, rs.transport_mode, rs.geometry_json,
+					        l.public_code, l.line_name, l.colour, l.text_colour
+					 FROM $shape_table rs
+					 INNER JOIN " . self::table('ovhi', 'lines') . " l ON l.line_ref = rs.line_ref
+					 WHERE rs.min_lat <= %f AND rs.max_lat >= %f
+					   AND rs.min_lon <= %f AND rs.max_lon >= %f
+					   AND rs.transport_mode IN ('bus', 'water')",
+					$north,
+					$south,
+					$east,
+					$west
+				),
+				ARRAY_A
+			);
+
+			foreach ((array) $rows as $row) {
+				$is_boat = isset($row['transport_mode']) && $row['transport_mode'] === 'water';
+				$line_ref = trim((string) $row['line_ref']);
+				if ($line_ref === '' || in_array($line_ref, $is_boat ? $hidden_boat_lines : $hidden_lines, true)) {
+					continue;
+				}
+				$coordinates = json_decode((string) $row['geometry_json'], true);
+				if (!is_array($coordinates)) {
+					continue;
+				}
+				$coordinates = self::clip_route_coordinates_to_bounds($coordinates, $north, $south, $east, $west);
+				if (empty($coordinates)) {
+					continue;
+				}
+
+				$line_name = trim((string) $row['public_code']);
+				if ($line_name === '') {
+					$line_name = trim((string) $row['line_name']);
+				}
+				if (strpos($line_name, ':') !== false) {
+					$line_name_parts = explode(':', $line_name);
+					$line_name = end($line_name_parts);
+				}
+				if ($is_boat && $line_name === '') {
+					$line_name = 'Veer';
+				}
+
+				$routes[] = array(
+					'coordinates' => $coordinates,
+					'connections' => array(array(
+						'ref' => $line_ref,
+						'name' => $line_name,
+						'direction' => trim((string) $row['direction_type']),
+						'transportMode' => $is_boat ? 'water' : 'bus',
+						'colour' => trim((string) $row['colour']),
+						'textColour' => trim((string) $row['text_colour']),
+					)),
+				);
+			}
+		}
+
+		$hidden_train_directions = array_values(array_unique(array_merge($hidden_directions, $hidden_schedule_directions)));
+		$train_station_codes = array();
+		if (self::get_ns_route_api_key() !== '') {
+			$train_station_codes = self::get_train_station_codes_for_bounds($north, $south, $east, $west);
+			sort($train_station_codes, SORT_STRING);
+		}
+		$train_directions = self::get_train_route_refs_for_bounds(
+			$hidden_train_directions,
+			$train_station_codes
+		);
+		$train_route_context = md5(implode('|', array(
+			implode(',', $train_station_codes),
+			isset($train_import['imported_at']) ? $train_import['imported_at'] : '',
+			self::get_train_service_date_string(),
+		)));
+
+		$response = array(
+			'routes' => $routes,
+			'trainDirections' => $train_directions,
+			'trainRouteContext' => $train_route_context,
+		);
+		self::cache_set($cache_key, $response, 2 * MINUTE_IN_SECONDS);
+		wp_send_json_success($response);
+	}
+
+	private static function clip_route_coordinates_to_bounds(array $coordinates, $north, $south, $east, $west) {
+		$segments = array();
+		$current = array();
+		$point_count = count($coordinates);
+		for ($i = 1; $i < $point_count; $i++) {
+			$start = $coordinates[$i - 1];
+			$end = $coordinates[$i];
+			if (!isset($start[0], $start[1], $end[0], $end[1])
+				|| !is_numeric($start[0]) || !is_numeric($start[1])
+				|| !is_numeric($end[0]) || !is_numeric($end[1])) {
+				if (count($current) >= 2) {
+					$segments[] = $current;
+				}
+				$current = array();
+				continue;
+			}
+
+			$clipped = self::clip_route_segment_to_bounds($start, $end, $north, $south, $east, $west);
+			if ($clipped === null) {
+				if (count($current) >= 2) {
+					$segments[] = $current;
+				}
+				$current = array();
+				continue;
+			}
+
+			$clipped_start = $clipped[0];
+			$clipped_end = $clipped[1];
+			if (empty($current)) {
+				$current[] = $clipped_start;
+			} elseif (abs($current[count($current) - 1][0] - $clipped_start[0]) > 0.0000001
+				|| abs($current[count($current) - 1][1] - $clipped_start[1]) > 0.0000001) {
+				if (count($current) >= 2) {
+					$segments[] = $current;
+				}
+				$current = array($clipped_start);
+			}
+			$current[] = $clipped_end;
+
+			if (abs($clipped_end[0] - (float) $end[0]) > 0.0000001
+				|| abs($clipped_end[1] - (float) $end[1]) > 0.0000001) {
+				if (count($current) >= 2) {
+					$segments[] = $current;
+				}
+				$current = array();
+			}
+		}
+
+		if (count($current) >= 2) {
+			$segments[] = $current;
+		}
+		return $segments;
+	}
+
+	private static function clip_route_segment_to_bounds(array $start, array $end, $north, $south, $east, $west) {
+		$x0 = (float) $start[1];
+		$y0 = (float) $start[0];
+		$dx = (float) $end[1] - $x0;
+		$dy = (float) $end[0] - $y0;
+		$u1 = 0.0;
+		$u2 = 1.0;
+		$p_values = array(-$dx, $dx, -$dy, $dy);
+		$q_values = array($x0 - $west, $east - $x0, $y0 - $south, $north - $y0);
+
+		foreach ($p_values as $index => $p) {
+			$q = $q_values[$index];
+			if (abs($p) < 0.000000000001) {
+				if ($q < 0) {
+					return null;
+				}
+				continue;
+			}
+
+			$ratio = $q / $p;
+			if ($p < 0) {
+				$u1 = max($u1, $ratio);
+			} else {
+				$u2 = min($u2, $ratio);
+			}
+			if ($u1 > $u2) {
+				return null;
+			}
+		}
+
+		return array(
+			array($y0 + ($u1 * $dy), $x0 + ($u1 * $dx)),
+			array($y0 + ($u2 * $dy), $x0 + ($u2 * $dx)),
+		);
+	}
+
+	private static function get_train_route_refs_for_bounds(array $hidden_directions, array $station_codes) {
+		global $wpdb;
+		$journeys_table = self::table('ovtd', 'journeys');
+		$journey_stops_table = self::table('ovtd', 'journey_stops');
+		$directions_table = self::table('ovtd', 'directions');
+		foreach (array($journeys_table, $journey_stops_table, $directions_table) as $table) {
+			if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))) !== $table) {
+				return array();
+			}
+		}
+		if (self::get_ns_route_api_key() === '') {
+			if (self::cache_get('ovmap_ns_route_key_missing_v1') === false) {
+				error_log('Ovalino Map: NS Spoorkaart API-sleutel ontbreekt; treinroutes worden niet getoond.');
+				self::cache_set('ovmap_ns_route_key_missing_v1', 1, DAY_IN_SECONDS);
+			}
+			return array();
+		}
+
+		if (empty($station_codes)) {
+			return array();
+		}
+
+		$placeholders = implode(',', array_fill(0, count($station_codes), '%s'));
+		$direction_rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT DISTINCT d.direction_ref, d.train_type, d.line_code, d.departure_name, d.destination_name
+				 FROM $journey_stops_table js
+				 INNER JOIN $journeys_table j ON j.journey_ref = js.journey_ref
+				 INNER JOIN $directions_table d ON d.direction_ref = j.direction_ref
+				 WHERE js.station_code IN ($placeholders)
+				 ORDER BY d.direction_ref ASC",
+				$station_codes
+			),
+			ARRAY_A
+		);
+		$visible = array();
+		$seen_connections = array();
+		foreach ((array) $direction_rows as $direction) {
+			$direction_ref = isset($direction['direction_ref']) ? trim((string) $direction['direction_ref']) : '';
+			if ($direction_ref === '' || in_array($direction_ref, $hidden_directions, true)) {
+				continue;
+			}
+
+			$line_code = strtolower(trim((string) $direction['line_code']));
+			$train_type = strtolower(trim((string) $direction['train_type']));
+			$departure = strtolower(trim((string) $direction['departure_name']));
+			$destination = strtolower(trim((string) $direction['destination_name']));
+			$connection_key = 'ref|' . $direction_ref;
+			if ($departure !== '' && $destination !== '' && ($line_code !== '' || $train_type !== '')) {
+				$endpoints = array($departure, $destination);
+				sort($endpoints, SORT_STRING);
+				$service_type = $line_code !== '' ? 'line|' . $line_code : 'type|' . $train_type;
+				$connection_key = $service_type . '|' . implode('|', $endpoints);
+			}
+			if (!isset($seen_connections[$connection_key])) {
+				$seen_connections[$connection_key] = true;
+				$visible[] = $direction_ref;
+			}
+		}
+		return array_values(array_unique($visible));
+	}
+
+	public static function ajax_get_train_route() {
+		$north = isset($_GET['north']) ? (float) $_GET['north'] : 0;
+		$south = isset($_GET['south']) ? (float) $_GET['south'] : 0;
+		$east = isset($_GET['east']) ? (float) $_GET['east'] : 0;
+		$west = isset($_GET['west']) ? (float) $_GET['west'] : 0;
+		$direction_ref = isset($_GET['direction_ref'])
+			? sanitize_text_field(wp_unslash($_GET['direction_ref']))
+			: '';
+		if ($direction_ref === '' || $north < $south || $north > 90 || $south < -90 || $east < -180 || $east > 180 || $west < -180 || $west > 180 || $east < $west) {
+			wp_send_json_error(array('message' => 'Ongeldige treinrouteaanvraag.'), 400);
+		}
+
+		$hidden_directions = array_values(array_unique(array_merge(
+			self::normalize_hidden_values(get_option('ovtd_hidden_directions', array())),
+			self::normalize_hidden_values(get_option('ovtd_hidden_schedule_directions', array()))
+		)));
+		if (in_array($direction_ref, $hidden_directions, true)) {
+			wp_send_json_success(array());
+		}
+
+		$station_codes = self::get_train_station_codes_for_bounds($north, $south, $east, $west);
+		if (empty($station_codes)) {
+			wp_send_json_success(array());
+		}
+		wp_send_json_success(self::get_train_route_for_direction($direction_ref, $station_codes));
+	}
+
+	private static function get_train_station_codes_for_bounds($north, $south, $east, $west) {
+		global $wpdb;
+		$cache_key = 'ovmap_train_stations_v2_' . md5(implode('|', array($north, $south, $east, $west)));
+		$cached_codes = self::cache_get($cache_key);
+		if (is_array($cached_codes)) {
+			return $cached_codes;
+		}
+
+		$stations_table = self::table('ovtd', 'stations');
+		if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($stations_table))) !== $stations_table) {
+			return array();
+		}
+
+		$station_rows = $wpdb->get_results("SELECT station_code, x, y FROM $stations_table", ARRAY_A);
+		$station_codes = array();
+		$station_buffer = 0.25;
+		$station_south = max(-90, $south - $station_buffer);
+		$station_north = min(90, $north + $station_buffer);
+		$station_west = max(-180, $west - $station_buffer);
+		$station_east = min(180, $east + $station_buffer);
+		foreach ((array) $station_rows as $station) {
+			$coords = self::rd_to_wgs84($station['x'], $station['y']);
+			if ($coords['lat'] >= $station_south && $coords['lat'] <= $station_north && $coords['lon'] >= $station_west && $coords['lon'] <= $station_east) {
+				$station_codes[] = strtoupper(trim((string) $station['station_code']));
+			}
+		}
+		$station_codes = array_values(array_unique(array_filter($station_codes, 'strlen')));
+		self::cache_set($cache_key, $station_codes, 10 * MINUTE_IN_SECONDS);
+		return $station_codes;
+	}
+
+	private static function get_train_route_for_direction($direction_ref, array $station_codes) {
+		global $wpdb;
+		$journeys_table = self::table('ovtd', 'journeys');
+		$journey_stops_table = self::table('ovtd', 'journey_stops');
+		$directions_table = self::table('ovtd', 'directions');
+		foreach (array($journeys_table, $journey_stops_table, $directions_table) as $table) {
+			if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))) !== $table) {
+				return array();
+			}
+		}
+
+		$api_key = self::get_ns_route_api_key();
+		if ($api_key === '') {
+			if (self::cache_get('ovmap_ns_route_key_missing_v1') === false) {
+				error_log('Ovalino Map: NS Spoorkaart API-sleutel ontbreekt; treinroutes worden niet getoond.');
+				self::cache_set('ovmap_ns_route_key_missing_v1', 1, DAY_IN_SECONDS);
+			}
+			return array();
+		}
+
+		$train_import = get_option('ovtd_import_info', array());
+		$route_cache_key = 'ovmap_train_route_v4_' . md5(implode('|', array(
+			$direction_ref,
+			implode(',', $station_codes),
+			isset($train_import['imported_at']) ? $train_import['imported_at'] : '',
+			self::get_train_service_date_string(),
+		)));
+		$cached_routes = self::cache_get($route_cache_key);
+		if (is_array($cached_routes)) {
+			return $cached_routes;
+		}
+
+		$placeholders = implode(',', array_fill(0, count($station_codes), '%s'));
+		$direction = $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT DISTINCT d.direction_ref, d.train_type, d.line_code, d.departure_name, d.destination_name
+				 FROM $journey_stops_table js
+				 INNER JOIN $journeys_table j ON j.journey_ref = js.journey_ref
+				 INNER JOIN $directions_table d ON d.direction_ref = j.direction_ref
+				 WHERE d.direction_ref = %s AND js.station_code IN ($placeholders)
+				 LIMIT 1",
+				array_merge(array($direction_ref), $station_codes)
+			),
+			ARRAY_A
+		);
+		if (!$direction) {
+			self::cache_set($route_cache_key, array(), 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$journey_stop_rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT route_stops.journey_ref, route_stops.station_code
+				 FROM $journeys_table j
+				 INNER JOIN $journey_stops_table route_stops ON route_stops.journey_ref = j.journey_ref
+				 WHERE j.direction_ref = %s
+				   AND EXISTS (
+				     SELECT 1 FROM $journey_stops_table local_stops
+				     WHERE local_stops.journey_ref = j.journey_ref
+				       AND local_stops.station_code IN ($placeholders)
+				   )
+				 ORDER BY route_stops.journey_ref ASC, route_stops.stop_order ASC",
+				array_merge(array($direction_ref), $station_codes)
+			),
+			ARRAY_A
+		);
+		$journeys = array();
+		foreach ((array) $journey_stop_rows as $stop_row) {
+			$journey_ref = trim((string) $stop_row['journey_ref']);
+			$station_code = strtoupper(trim((string) $stop_row['station_code']));
+			if ($journey_ref !== '' && $station_code !== '') {
+				$journeys[$journey_ref][] = $station_code;
+			}
+		}
+
+		$badge = class_exists('OV_Trein_Dienstregeling')
+			? OV_Trein_Dienstregeling::get_line_badge($direction['train_type'], $direction['line_code'])
+			: trim((string) $direction['train_type']);
+		$line_code = trim((string) $direction['line_code']);
+		$departure = trim((string) $direction['departure_name']);
+		$destination = trim((string) $direction['destination_name']);
+		$connection = implode(' - ', array_values(array_filter(array($departure, $destination), 'strlen')));
+		$name = $line_code !== ''
+			? $badge
+			: trim(implode(' ', array_values(array_filter(array($badge, $connection), 'strlen'))));
+		$schedule_url = '';
+		if (class_exists('OV_Trein_Dienstregeling') && method_exists('OV_Trein_Dienstregeling', 'build_schedule_url_for_direction')) {
+			$schedule_url = OV_Trein_Dienstregeling::build_schedule_url_for_direction(
+				$direction_ref,
+				self::get_train_service_date_string(),
+				self::get_train_schedule_page_url()
+			);
+		}
+		if ($schedule_url === '') {
+			self::cache_set($route_cache_key, array(), 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$connection_data = array(
+			'ref' => $direction_ref,
+			'name' => $name,
+			'direction' => $direction_ref,
+			'transportMode' => 'train',
+			'scheduleUrl' => $schedule_url,
+			'departure' => $departure,
+			'destination' => $destination,
+			'badge' => $badge,
+			'lineCode' => $line_code,
+			'trainType' => trim((string) $direction['train_type']),
+		);
+		$routes = array();
+		$seen_sequences = array();
+		foreach ($journeys as $route_station_codes) {
+			if (count(array_unique($route_station_codes)) < 2) {
+				continue;
+			}
+			$sequence_key = implode('|', $route_station_codes);
+			if (isset($seen_sequences[$sequence_key])) {
+				continue;
+			}
+			$seen_sequences[$sequence_key] = true;
+
+			$geometry_parts = self::get_ns_route_geometry($route_station_codes, $api_key);
+			if (empty($geometry_parts)) {
+				continue;
+			}
+			$routes[] = array(
+				'coordinates' => $geometry_parts,
+				'connections' => array($connection_data),
+			);
+		}
+		self::cache_set($route_cache_key, $routes, !empty($routes) ? 10 * MINUTE_IN_SECONDS : 5 * MINUTE_IN_SECONDS);
+		return $routes;
+	}
+
+	private static function get_ns_route_api_key() {
+		$settings = get_option('ovhi_live_delay_settings', array());
+		return is_array($settings) && isset($settings['ns_virtual_train_api_key'])
+			? trim((string) $settings['ns_virtual_train_api_key'])
+			: '';
+	}
+
+	private static function get_ns_route_geometry(array $station_codes, $api_key) {
+		$reverse_station_codes = array_reverse($station_codes);
+		if (strcmp(implode('|', $station_codes), implode('|', $reverse_station_codes)) > 0) {
+			$station_codes = $reverse_station_codes;
+		}
+		$cache_key = 'ovmap_ns_route_v2_' . md5(implode('|', $station_codes));
+		$cached_geometry = self::cache_get($cache_key);
+		if (is_array($cached_geometry)) {
+			return $cached_geometry;
+		}
+
+		$url = add_query_arg(
+			'stations',
+			implode(',', $station_codes),
+			'https://gateway.apiportal.ns.nl/Spoorkaart-API/api/v1/traject.geojson'
+		);
+		$response = wp_remote_get($url, array(
+			'timeout' => 10,
+			'headers' => array(
+				'Accept' => 'application/geo+json',
+				'Ocp-Apim-Subscription-Key' => $api_key,
+			),
+		));
+		if (is_wp_error($response)) {
+			error_log('Ovalino Map: NS route-aanvraag mislukt: ' . $response->get_error_message());
+			self::cache_set($cache_key, array(), 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$status = (int) wp_remote_retrieve_response_code($response);
+		$data = json_decode(wp_remote_retrieve_body($response), true);
+		if ($status < 200 || $status >= 300 || !is_array($data)) {
+			error_log('Ovalino Map: NS route-aanvraag gaf HTTP ' . $status . '.');
+			self::cache_set($cache_key, array(), 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+		if (!isset($data['features']) && isset($data['payload']['features']) && is_array($data['payload']['features'])) {
+			$data = $data['payload'];
+		}
+
+		$geometry_parts = array();
+		foreach (isset($data['features']) && is_array($data['features']) ? $data['features'] : array() as $feature) {
+			if (empty($feature['geometry']) || !is_array($feature['geometry'])) {
+				continue;
+			}
+			$geometry = $feature['geometry'];
+			$type = isset($geometry['type']) ? $geometry['type'] : '';
+			$coordinate_sets = array();
+			if ($type === 'LineString' && isset($geometry['coordinates']) && is_array($geometry['coordinates'])) {
+				$coordinate_sets[] = $geometry['coordinates'];
+			} elseif ($type === 'MultiLineString' && isset($geometry['coordinates']) && is_array($geometry['coordinates'])) {
+				$coordinate_sets = $geometry['coordinates'];
+			}
+			foreach ($coordinate_sets as $coordinate_set) {
+				$line = array();
+				foreach ($coordinate_set as $position) {
+					if (is_array($position) && isset($position['longitude'], $position['latitude'])) {
+						$lon = $position['longitude'];
+						$lat = $position['latitude'];
+					} elseif (is_array($position) && isset($position[0], $position[1])) {
+						$lon = $position[0];
+						$lat = $position[1];
+					} else {
+						continue;
+					}
+					if (is_numeric($lat) && is_numeric($lon) && abs((float) $lat) <= 90 && abs((float) $lon) <= 180) {
+						$line[] = array((float) $lat, (float) $lon);
+					}
+				}
+				if (count($line) >= 2) {
+					$geometry_parts[] = $line;
+				}
+			}
+		}
+
+		self::cache_set($cache_key, $geometry_parts, 12 * HOUR_IN_SECONDS);
+		return $geometry_parts;
+	}
+
+	private static function get_train_service_date_string() {
+		$now = current_datetime();
+		if ((int) $now->format('G') < 5) {
+			$now = $now->modify('-1 day');
+		}
+		return $now->format('Y-m-d');
+	}
+
+	private static function normalize_hidden_values($values) {
+		if (!is_array($values)) {
+			return array();
+		}
+		$values = array_values(array_filter(array_map('trim', $values), 'strlen'));
+		sort($values);
+		return $values;
 	}
 
 	private static function get_current_service_date_string() {
@@ -490,6 +1168,7 @@ class Ovalino_Map {
 		}
 
 		$cleaned = preg_replace('/\s+via(?:\s+.*)?$/i', '', $value);
+		$cleaned = preg_replace('/\s+niet(?:\s+.*)?$/i', '', $value);
 		$cleaned = trim((string) $cleaned);
 
 		return $cleaned !== '' ? $cleaned : $value;
@@ -521,6 +1200,22 @@ class Ovalino_Map {
 		return $chosen;
 	}
 
+	private static function get_departure_line_name(array $item) {
+		$line_name = trim(isset($item['public_code']) ? (string) $item['public_code'] : '');
+		if ($line_name === '') {
+			$line_name = trim(isset($item['line_name']) ? (string) $item['line_name'] : '');
+		}
+		if (strpos($line_name, ':') !== false) {
+			$parts_ref = explode(':', $line_name);
+			$line_name = end($parts_ref);
+		}
+		if (isset($item['transport_mode']) && $item['transport_mode'] === 'water'
+			&& ($line_name === '' || strtolower($line_name) === 'veer' || empty($item['public_code']))) {
+			return 'Veer';
+		}
+		return $line_name;
+	}
+
 	private static function get_batch_departures($quay_codes, $now, $two_hours_later, $service_dates, $hidden_lines = array(), $hidden_boat_lines = array()) {
 		global $wpdb;
 		if (empty($quay_codes) || empty($service_dates)) return array();
@@ -528,18 +1223,14 @@ class Ovalino_Map {
 		$departures_by_quay = array();
 		$timezone = wp_timezone();
 
-		// Gebruik min/max als SQL-grens, maar itereer alleen de actuele OV-servicedag.
-		// De +1 dag-correctie voor ritten na middernacht (total_seconds < 5u) geldt enkel
-		// voor de huidige OV-dag; bij de volgende kalenderdag zou de correctie dubbel tellen.
-		$service_date_min = min($service_dates);
-		$service_date_max = max($service_dates);
+		// Beide queries verwerken alleen de actuele OV-servicedag; beperk de SQL-resultaten
+		// daarom tot beschikbaarheden die deze dag omvatten.
 		$current_ov_service_date = self::get_service_date_for_timestamp($now);
-		$service_dates_arr = array($current_ov_service_date);
 
 		$placeholders = implode(',', array_fill(0, count($quay_codes), '%s'));
-		$params = array_merge($quay_codes);
-		$params[] = $service_date_min;
-		$params[] = $service_date_max;
+		$params = array_values($quay_codes);
+		$params[] = $current_ov_service_date;
+		$params[] = $current_ov_service_date;
 
 		// 1. Haal de scheduled_stop_refs per quay op
 		$assignments_rows = $wpdb->get_results(
@@ -597,7 +1288,7 @@ class Ovalino_Map {
 			$items_by_quay[$q][$key]['destinations'][$dest_cleaned]++;
 		}
 
-		// 3. Batch-opvraging van alle vertrektijden voor deze quays binnen de service dates
+		// 3. Batch-opvraging van alle vertrektijden voor deze quays op de actuele servicedag
 		$sql_deps = "
 			SELECT ass.quay_code, so.offset_seconds, j.departure_seconds, j.journey_ref AS journey_ref,
 			       COALESCE(NULLIF(j.journey_number, ''), SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(j.journey_ref, CHAR(58), -1), CHAR(45), -2), CHAR(45), 1)) AS journey_number,
@@ -696,15 +1387,9 @@ class Ovalino_Map {
 					'timestamp' => $ts,
 					'delay_seconds' => $delay_seconds,
 					'is_cancelled' => $is_cancelled,
+					'journey_number' => isset($row['journey_number']) ? trim((string) $row['journey_number']) : '',
 				);
 			}
-		}
-
-		$next_departure_by_quay_line = array();
-		foreach ($candidates_by_quay_line as $key => $times) {
-			ksort($times, SORT_NUMERIC);
-			$ts = key($times);
-			$next_departure_by_quay_line[$key] = $times[$ts];
 		}
 
 		// 4. Batch-opvraging van operationele bestemmingen
@@ -807,7 +1492,10 @@ class Ovalino_Map {
 			$resolved_destination_by_quay_line[$key] = reset($candidates);
 		}
 
-		// 5. Bouw het resultaat op
+		// 5. Selecteer ritten: meerdere ritten per publieke buslijn, één per bootrichting.
+		$bus_lines_by_quay = array();
+		$bus_candidates_by_line = array();
+		$selected_departures = array();
 		foreach ($items_by_quay as $q => $lines) {
 			foreach ($lines as $line_key => $item) {
 				$is_boat = isset($item['transport_mode']) && $item['transport_mode'] === 'water';
@@ -822,37 +1510,79 @@ class Ovalino_Map {
 				}
 
 				$lookup_key = $q . '|' . $item['line_ref'] . '|' . $item['direction_type'];
+				$line_name = self::get_departure_line_name($item);
+				if (!$is_boat) {
+					$line_identity_name = $line_name !== '' ? $line_name : (string) $item['line_ref'];
+					$line_identity = function_exists('mb_strtolower')
+						? mb_strtolower($line_identity_name, 'UTF-8')
+						: strtolower($line_identity_name);
+					$bus_lines_by_quay[$q][$line_identity] = true;
+				}
+				if (!isset($candidates_by_quay_line[$lookup_key])) {
+					continue;
+				}
 
-				if (isset($next_departure_by_quay_line[$lookup_key])) {
-					$departure = $next_departure_by_quay_line[$lookup_key];
-
-					$fallback_destination = self::pick_primary_destination_local($item['destinations'], $item['line_name']);
-					$destination = isset($resolved_destination_by_quay_line[$lookup_key]) ? $resolved_destination_by_quay_line[$lookup_key] : $fallback_destination;
-
-					$line_name = trim($item['public_code']);
-					if ($line_name === '') {
-						$line_name = trim($item['line_name']);
-					}
-					if (strpos($line_name, ':') !== false) {
-						$parts_ref = explode(':', $line_name);
-						$line_name = end($parts_ref);
-					}
-					if ($is_boat && ($line_name === '' || strtolower($line_name) === 'veer' || strtolower($item['public_code']) === '')) {
-						$line_name = 'Veer';
-					}
-
-					$departures_by_quay[$q][] = array(
-						'line' => $line_name,
-						'destination' => $destination,
-						'time' => $departure['time'],
-						'delay_seconds' => isset($departure['delay_seconds']) ? (int) $departure['delay_seconds'] : 0,
-						'is_cancelled' => !empty($departure['is_cancelled']),
-						'lineRef' => $item['line_ref'],
-						'direction' => $item['direction_type'],
-						'transport_mode' => $is_boat ? 'water' : 'bus',
-						'timestamp' => $departure['timestamp']
+				$departure_candidates = array();
+				foreach ($candidates_by_quay_line[$lookup_key] as $departure) {
+					$departure_candidates[] = array(
+						'departure' => $departure,
+						'item' => $item,
+						'lookup_key' => $lookup_key,
+						'line_name' => $line_name,
+						'is_boat' => $is_boat,
 					);
 				}
+
+				if ($is_boat) {
+					usort($departure_candidates, function($a, $b) {
+						return $a['departure']['timestamp'] <=> $b['departure']['timestamp'];
+					});
+					$selected_departures[$q] = isset($selected_departures[$q]) ? $selected_departures[$q] : array();
+					$selected_departures[$q][] = reset($departure_candidates);
+					continue;
+				}
+
+				$bus_candidates_by_line[$q][$line_identity] = isset($bus_candidates_by_line[$q][$line_identity])
+					? array_merge($bus_candidates_by_line[$q][$line_identity], $departure_candidates)
+					: $departure_candidates;
+			}
+		}
+
+		foreach ($bus_candidates_by_line as $q => $lines) {
+			$line_count = isset($bus_lines_by_quay[$q]) ? count($bus_lines_by_quay[$q]) : 0;
+			$departure_limit = $line_count > 4 ? 1 : ($line_count >= 2 ? 2 : 3);
+			foreach ($lines as $candidates) {
+				usort($candidates, function($a, $b) {
+					return $a['departure']['timestamp'] <=> $b['departure']['timestamp'];
+				});
+				$selected_departures[$q] = isset($selected_departures[$q]) ? $selected_departures[$q] : array();
+				foreach (array_slice($candidates, 0, $departure_limit) as $candidate) {
+					$selected_departures[$q][] = $candidate;
+				}
+			}
+		}
+
+		// 6. Bouw het resultaat op
+		foreach ($selected_departures as $q => $departures) {
+			foreach ($departures as $selected) {
+				$item = $selected['item'];
+				$lookup_key = $selected['lookup_key'];
+				$departure = $selected['departure'];
+				$fallback_destination = self::pick_primary_destination_local($item['destinations'], $item['line_name']);
+				$destination = isset($resolved_destination_by_quay_line[$lookup_key]) ? $resolved_destination_by_quay_line[$lookup_key] : $fallback_destination;
+
+				$departures_by_quay[$q][] = array(
+					'line' => $selected['line_name'],
+					'destination' => $destination,
+					'time' => $departure['time'],
+					'delay_seconds' => isset($departure['delay_seconds']) ? (int) $departure['delay_seconds'] : 0,
+					'is_cancelled' => !empty($departure['is_cancelled']),
+					'lineRef' => $item['line_ref'],
+					'direction' => $item['direction_type'],
+					'transport_mode' => $selected['is_boat'] ? 'water' : 'bus',
+					'journey_number' => isset($departure['journey_number']) ? $departure['journey_number'] : '',
+					'timestamp' => $departure['timestamp']
+				);
 			}
 		}
 
@@ -862,7 +1592,7 @@ class Ovalino_Map {
 				return $a['timestamp'] <=> $b['timestamp'];
 			});
 			foreach ($deps as &$dep) {
-				unset($dep['timestamp']);
+				$dep['timestamp'] = isset($dep['timestamp']) ? (int) $dep['timestamp'] : 0;
 			}
 		}
 
@@ -1106,6 +1836,10 @@ class Ovalino_Map {
 		global $wpdb;
 		if (empty($station_codes) || empty($service_dates)) return array();
 
+		if (class_exists('OV_Halte_Importer') && is_callable(array('OV_Halte_Importer', 'maybe_sync_remote_realtime_delays'))) {
+			OV_Halte_Importer::maybe_sync_remote_realtime_delays();
+		}
+
 		$normalized_station_codes = array();
 		foreach ($station_codes as $station_code) {
 			$normalized = self::normalize_station_code($station_code);
@@ -1162,6 +1896,22 @@ class Ovalino_Map {
 		// Fetch realtime delay rows for these results with the same resilient matching as the frontend
 		$lookup_journey_refs = array();
 		$scheduled_refs_by_lookup = array();
+		$replacement_refs_by_lookup = array();
+		$scheduled_train_refs = array();
+		$scheduled_numbers = array();
+		foreach ($results as $r) {
+			$train_number = isset($r['train_number']) ? trim((string) $r['train_number']) : '';
+			if ($train_number === '' || !ctype_digit($train_number)) {
+				continue;
+			}
+			$normalized_train_number = (string) (int) $train_number;
+			if ($normalized_train_number === '0') {
+				continue;
+			}
+			$scheduled_numbers[$normalized_train_number] = true;
+			$scheduled_ref = trim((string) $r['journey_ref']);
+			$scheduled_train_refs[$normalized_train_number][$scheduled_ref] = true;
+		}
 		foreach ($results as $r) {
 			$scheduled_ref = isset($r['journey_ref']) ? trim((string) $r['journey_ref']) : '';
 			$train_number = isset($r['train_number']) ? trim((string) $r['train_number']) : '';
@@ -1170,6 +1920,11 @@ class Ovalino_Map {
 			if ($train_number !== '') {
 				$refs[] = $train_number;
 				$refs[] = 'NS:' . $train_number;
+				if (ctype_digit($train_number)) {
+					$normalized_train_number = (string) (int) $train_number;
+					$refs[] = $normalized_train_number;
+					$refs[] = 'NS:' . $normalized_train_number;
+				}
 			}
 			if (strpos($scheduled_ref, ':') !== false) {
 				$parts = explode(':', $scheduled_ref);
@@ -1179,6 +1934,22 @@ class Ovalino_Map {
 				$lookup_journey_refs[] = $ref;
 				if (!isset($scheduled_refs_by_lookup[$ref])) $scheduled_refs_by_lookup[$ref] = array();
 				$scheduled_refs_by_lookup[$ref][] = $scheduled_ref;
+			}
+		}
+		if (class_exists('OV_Trein_Dienstregeling')) {
+			foreach ($scheduled_train_refs as $train_number => $journey_refs) {
+				if (count($journey_refs) !== 1) {
+					continue;
+				}
+				$scheduled_ref = (string) key($journey_refs);
+				foreach (OV_Trein_Dienstregeling::get_replacement_train_number_variants($train_number) as $replacement_number) {
+					if (isset($scheduled_numbers[$replacement_number])) {
+						continue;
+					}
+					$lookup_journey_refs[] = $replacement_number;
+					$scheduled_refs_by_lookup[$replacement_number][] = $scheduled_ref;
+					$replacement_refs_by_lookup[$replacement_number][$scheduled_ref] = true;
+				}
 			}
 		}
 		$lookup_journey_refs = array_values(array_unique($lookup_journey_refs));
@@ -1191,20 +1962,61 @@ class Ovalino_Map {
 			foreach ($normalized_station_codes as $sc) {
 				$all_station_codes[] = strtolower($sc);
 				$all_station_codes[] = strtoupper($sc);
+				$all_station_codes[] = 'NL:Q:' . strtoupper($sc);
+				if (preg_match('/^NL:Q:(\d+)$/i', $sc, $matches)) {
+					$all_station_codes[] = $matches[1];
+				} elseif (preg_match('/^\d+$/', $sc)) {
+					$all_station_codes[] = 'NL:Q:' . $sc;
+				}
 			}
 			$all_station_codes = array_values(array_unique($all_station_codes));
 			$station_placeholders = implode(',', array_fill(0, count($all_station_codes), '%s'));
 
-			$params_delay = array_merge($lookup_journey_refs, $all_station_codes);
+			$two_hours_ago = gmdate('Y-m-d H:i:s', time() - (2 * HOUR_IN_SECONDS));
+			$params_delay = array_merge($lookup_journey_refs, $all_station_codes, array($two_hours_ago));
 			$delay_rows = $wpdb->get_results($wpdb->prepare(
-				"SELECT journey_ref, stop_code, delay_seconds, is_cancelled FROM $realtime_table WHERE journey_ref IN ($j_placeholders) AND stop_code IN ($station_placeholders)",
+				"SELECT journey_ref, stop_code, delay_seconds, is_cancelled, expected_time, service_date, is_extra_train, change_type FROM $realtime_table WHERE journey_ref IN ($j_placeholders) AND stop_code IN ($station_placeholders) AND updated_at >= %s",
 				...$params_delay
 			), ARRAY_A);
 			if (!empty($delay_rows)) {
 				foreach ($delay_rows as $d_row) {
-					$matched_refs = isset($scheduled_refs_by_lookup[$d_row['journey_ref']]) ? $scheduled_refs_by_lookup[$d_row['journey_ref']] : array($d_row['journey_ref']);
+					$change_type = isset($d_row['change_type']) ? (int) $d_row['change_type'] : 0;
+					// The realtime daemon stores prioritized cancellation types as WT=62.
+					$has_untyped_cancellation = $change_type === 0 && !empty($d_row['is_cancelled']);
+					if ($change_type === 32) {
+						$d_row['is_cancelled'] = 1;
+					} elseif ($change_type === 39) {
+						$d_row['is_cancelled'] = 0;
+					} elseif (!in_array($change_type, array(25, 44, 62), true) && !$has_untyped_cancellation) {
+						$d_row['is_cancelled'] = 0;
+					}
+					$source_ref = trim((string) $d_row['journey_ref']);
+					$is_replacement = isset($replacement_refs_by_lookup[$source_ref]);
+					if ($is_replacement) {
+						continue;
+					}
+					$matched_refs = isset($scheduled_refs_by_lookup[$source_ref]) ? array_values(array_unique($scheduled_refs_by_lookup[$source_ref])) : array($source_ref);
+					if (count($matched_refs) > 1) {
+						$matched_refs = in_array($source_ref, $matched_refs, true) ? array($source_ref) : array();
+					}
 					foreach ($matched_refs as $matched_ref) {
-						$delay_map[$matched_ref . '|' . strtolower($d_row['stop_code'])] = $d_row;
+						if ($is_replacement && !empty($d_row['service_date']) && (string) $d_row['service_date'] !== (string) $service_date) {
+							continue;
+						}
+						$d_row['is_replacement'] = $is_replacement;
+						$stop_code = strtolower(trim((string) $d_row['stop_code']));
+						$stop_code_variants = array($stop_code);
+						if (preg_match('/^nl:q:(\d+)$/i', $stop_code, $matches)) {
+							$stop_code_variants[] = $matches[1];
+						} elseif (preg_match('/^\d+$/', $stop_code)) {
+							$stop_code_variants[] = 'nl:q:' . $stop_code;
+						}
+						foreach (array_unique($stop_code_variants) as $stop_code_variant) {
+							$key = $matched_ref . '|' . $stop_code_variant;
+							if (!isset($delay_map[$key]) || $is_replacement) {
+								$delay_map[$key] = $d_row;
+							}
+						}
 					}
 				}
 			}
@@ -1269,11 +2081,24 @@ class Ovalino_Map {
 			if ($key_for_delay !== '' && isset($delay_map[$key_for_delay])) {
 				$delay_seconds = isset($delay_map[$key_for_delay]['delay_seconds']) ? (int) $delay_map[$key_for_delay]['delay_seconds'] : 0;
 				$is_cancelled = !empty($delay_map[$key_for_delay]['is_cancelled']);
+				if (!empty($delay_map[$key_for_delay]['is_replacement']) && !empty($delay_map[$key_for_delay]['expected_time'])) {
+					try {
+						$replacement_time = new DateTimeImmutable((string) $delay_map[$key_for_delay]['expected_time'], wp_timezone());
+						$replacement_timestamp = $replacement_time->getTimestamp();
+					} catch (Exception $e) {
+						$replacement_timestamp = null;
+					}
+					if ($replacement_timestamp !== null) {
+						$ts = $replacement_timestamp;
+					}
+				}
 			} else {
 				$delay_seconds = isset($row['delay_seconds']) ? (int) $row['delay_seconds'] : 0;
 				$is_cancelled = !empty($row['is_cancelled']);
 			}
-			$visibility_ts = self::calculate_visibility_cutoff($ts, $delay_seconds);
+			$visibility_ts = !empty($delay_map[$key_for_delay]['is_replacement'])
+				? self::calculate_visibility_cutoff($ts, 0)
+				: self::calculate_visibility_cutoff($ts, $delay_seconds);
 
 			if ($visibility_ts >= $now && $ts <= $two_hours_later) {
 				$timezone = wp_timezone();
@@ -1284,14 +2109,24 @@ class Ovalino_Map {
 				$line_badge = class_exists('OV_Trein_Dienstregeling')
 					? OV_Trein_Dienstregeling::get_line_badge($row['train_type'], $row['line_code'])
 					: (string) $row['train_type'];
+				$expected_time_label = '';
+				if (!empty($delay_map[$key_for_delay]['expected_time']) && (int) $delay_seconds === 0) {
+					try {
+						$expected_time_label = (new DateTimeImmutable((string) $delay_map[$key_for_delay]['expected_time'], $timezone))->format('H:i');
+					} catch (Exception $e) {
+						$expected_time_label = '';
+					}
+				}
 				$departures_by_station[$station_code][] = array(
 					'line' => $line_badge,
 					'destination' => $row['destination'],
 					'time' => $dt->format('H:i'),
 					'delay_seconds' => isset($delay_seconds) ? (int) $delay_seconds : 0,
+					'expected_time' => $expected_time_label,
 					'is_cancelled' => !empty($is_cancelled),
 					'lineRef' => $direction_ref,
 					'direction' => $direction_ref,
+					'train_number' => isset($row['train_number']) ? (string) $row['train_number'] : '',
 					'timestamp' => $ts
 				);
 				$seen_direction_per_station[$station_code][] = $direction_ref;
@@ -1329,38 +2164,42 @@ class Ovalino_Map {
 		}
 	}
 
-	private static function get_train_directions($station_code) {
+	private static function get_train_directions_for_stations(array $station_codes, array $hidden_directions) {
 		global $wpdb;
-		$hidden_directions = get_option('ovtd_hidden_directions', array());
-		if (!is_array($hidden_directions)) {
-			$hidden_directions = array();
+		$station_codes = array_values(array_unique(array_filter(array_map('trim', $station_codes), 'strlen')));
+		if (empty($station_codes)) {
+			return array();
 		}
-		$hidden_directions = array_values(array_filter(array_map('trim', $hidden_directions), 'strlen'));
-		sort($hidden_directions);
 
-		$station_code = self::normalize_station_code($station_code);
+		$placeholders = implode(',', array_fill(0, count($station_codes), '%s'));
 		$sql = "
-			SELECT DISTINCT d.direction_ref as ref, d.destination_name as label, d.train_type, d.line_code
+			SELECT DISTINCT js.station_code, d.direction_ref as ref, d.destination_name as label, d.train_type, d.line_code
 			FROM " . self::table('ovtd', 'journey_stops') . " js
 			INNER JOIN " . self::table('ovtd', 'journeys') . " j ON j.journey_ref = js.journey_ref
 			INNER JOIN " . self::table('ovtd', 'directions') . " d ON d.direction_ref = j.direction_ref
-			WHERE LOWER(js.station_code) = LOWER(%s)
+			WHERE js.station_code IN ($placeholders)
+			ORDER BY js.station_code, d.direction_ref
 		";
-		$rows = $wpdb->get_results($wpdb->prepare($sql, $station_code), ARRAY_A);
+		$rows = $wpdb->get_results($wpdb->prepare($sql, $station_codes), ARRAY_A);
 
-		$filtered_rows = array();
-		foreach ($rows as $row) {
+		$directions_by_station = array();
+		foreach ((array) $rows as $row) {
+			$station_key = strtolower(trim((string) $row['station_code']));
 			$direction_ref = isset($row['ref']) ? trim((string) $row['ref']) : '';
-			if ($direction_ref !== '' && in_array($direction_ref, $hidden_directions, true)) {
+			if ($direction_ref === '' || in_array($direction_ref, $hidden_directions, true)) {
 				continue;
 			}
 			$row['badge'] = class_exists('OV_Trein_Dienstregeling')
 				? OV_Trein_Dienstregeling::get_line_badge($row['train_type'], $row['line_code'])
 				: (string) $row['train_type'];
-			$filtered_rows[] = $row;
+			unset($row['station_code']);
+			$directions_by_station[$station_key][$direction_ref] = $row;
 		}
 
-		return $filtered_rows;
+		foreach ($directions_by_station as $station_key => $directions) {
+			$directions_by_station[$station_key] = array_values($directions);
+		}
+		return $directions_by_station;
 	}
 
 	/**
@@ -1480,11 +2319,176 @@ class Ovalino_Map {
 
 		wp_enqueue_script(self::FRONTEND_SCRIPT);
 	}
+
+	public static function enqueue_assets_for_shortcode_page() {
+		$queried_object = get_queried_object();
+		if (!is_object($queried_object) || empty($queried_object->post_content)
+			|| !has_shortcode($queried_object->post_content, 'ov_reisplanner_map')) {
+			return;
+		}
+		self::enqueue_assets();
+	}
+
+	/**
+	 * Ruim oude ovmap-transients uit wp_options in kleine batches op.
+	 */
+	public static function maybe_cleanup_legacy_db_transients() {
+		if (get_option('ovmap_legacy_transients_cleaned_v1') === '1') {
+			return;
+		}
+		global $wpdb;
+		$like_val = $wpdb->esc_like('_transient_ovmap_') . '%';
+		$like_timeout = $wpdb->esc_like('_transient_timeout_ovmap_') . '%';
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s LIMIT 1000",
+				$like_val,
+				$like_timeout
+			)
+		);
+		if ($deleted === 0) {
+			update_option('ovmap_legacy_transients_cleaned_v1', '1', false);
+		}
+	}
+
+	private static function get_cache_dir() {
+		static $resolved = null;
+		if ($resolved !== null) {
+			return $resolved;
+		}
+		$candidates = array();
+		if (defined('WP_CONTENT_DIR')) {
+			$candidates[] = rtrim(WP_CONTENT_DIR, '/\\') . '/cache/ovalino/ovmap';
+		}
+		if (function_exists('get_temp_dir')) {
+			$candidates[] = rtrim(get_temp_dir(), '/\\') . '/ovalino-cache/ovmap';
+		}
+		foreach ($candidates as $dir) {
+			if (!is_dir($dir)) {
+				wp_mkdir_p($dir);
+			}
+			if (is_dir($dir) && is_writable($dir)) {
+				$parent = dirname($dir);
+				if (is_dir($parent) && is_writable($parent)) {
+					if (!file_exists($parent . '/.htaccess')) {
+						@file_put_contents($parent . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+					}
+					if (!file_exists($parent . '/index.php')) {
+						@file_put_contents($parent . '/index.php', "<?php\n// Silence is golden.\n");
+					}
+				}
+				if (!file_exists($dir . '/index.php')) {
+					@file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n");
+				}
+				$resolved = $dir;
+				return $resolved;
+			}
+		}
+		$resolved = '';
+		return $resolved;
+	}
+
+	private static function cache_get($key) {
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_get($key, 'ovalino_ovmap');
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		if (!is_file($file)) {
+			return false;
+		}
+		$raw = @file_get_contents($file);
+		if (!is_string($raw) || $raw === '') {
+			return false;
+		}
+		$payload = json_decode($raw, true);
+		if (!is_array($payload) || !array_key_exists('expires', $payload) || !array_key_exists('data', $payload)) {
+			@unlink($file);
+			return false;
+		}
+		$expires = (int) $payload['expires'];
+		if ($expires > 0 && $expires < time()) {
+			@unlink($file);
+			return false;
+		}
+		return $payload['data'];
+	}
+
+	private static function cache_set($key, $value, $ttl) {
+		$ttl = max(1, (int) $ttl);
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_set($key, $value, 'ovalino_ovmap', $ttl);
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+		$json = wp_json_encode(
+			array(
+				'expires' => time() + $ttl,
+				'data' => $value,
+			),
+			$flags
+		);
+		if (!is_string($json) || $json === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		$tmp = $file . '.' . uniqid('', true) . '.tmp';
+		$ok = (@file_put_contents($tmp, $json, LOCK_EX) !== false);
+		if ($ok) {
+			if (!@rename($tmp, $file)) {
+				@unlink($tmp);
+				$ok = (@file_put_contents($file, $json, LOCK_EX) !== false);
+			}
+		} else {
+			@unlink($tmp);
+		}
+		self::maybe_gc_cache_dir($dir);
+		return $ok;
+	}
+
+	private static function maybe_gc_cache_dir($dir) {
+		$marker = $dir . '/.gc_last';
+		$now = time();
+		if (is_file($marker) && ($now - (int) @filemtime($marker)) < 300) {
+			return;
+		}
+		@touch($marker);
+		$files = @glob($dir . '/*.json');
+		if (!is_array($files)) {
+			return;
+		}
+		foreach ($files as $file) {
+			$fh = @fopen($file, 'rb');
+			if (!$fh) {
+				continue;
+			}
+			$head = @fread($fh, 48);
+			@fclose($fh);
+			if (is_string($head) && preg_match('/^\{"expires":(\d+)/', $head, $matches)) {
+				$expires = (int) $matches[1];
+				if ($expires > 0 && $expires < $now) {
+					@unlink($file);
+				}
+			} else {
+				$mtime = @filemtime($file);
+				if ($mtime && ($now - $mtime) > DAY_IN_SECONDS) {
+					@unlink($file);
+				}
+			}
+		}
+	}
 }
 
 add_action('wp_enqueue_scripts', function() {
 	wp_register_style('ovalino-map-style', plugins_url('assets/map.css', __FILE__), array(), Ovalino_Map::VERSION);
 	wp_register_script('ovalino-map-script', plugins_url('assets/map.js', __FILE__), array('leaflet-js', 'leaflet-cluster-js'), Ovalino_Map::VERSION, true);
+	Ovalino_Map::enqueue_assets_for_shortcode_page();
 });
 
 Ovalino_Map::init();

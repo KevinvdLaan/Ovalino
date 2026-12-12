@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Ovalino Boot
  * Description: Toon een dienstregeling per veerdienst (boot) op basis van de data uit OV Halte Importer. Gebruikt dezelfde gedeelde dataset als OV Lijn Dienstregeling, gefilterd op TransportMode = water.
- * Version: 1.0.0
+ * Version: 1.0.2
  * Author: Kevin van der Laan
  * License: GPL-2.0-or-later
  * Requires Plugins: ov-halte-importer
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
 }
 
 class Ovalino_Boot {
-	const VERSION = '1.0.0';
+	const VERSION = '1.0.2';
 	const OPTION_HIDDEN_LINES = 'ovbo_hidden_lines';
 	const NONCE_ACTION = 'ovbo_save_settings';
 	const FRONTEND_STYLE = 'ovbo-frontend';
@@ -555,7 +555,7 @@ class Ovalino_Boot {
 				<?php endif; ?>
 				<button type="submit">Zoeken</button>
 				<?php if ($selected_line && $selected_variant && $has_opposite_direction) : ?>
-					<button type="submit" class="ovbo-opposite" onclick="this.form.ovbo_direction.value='<?php echo esc_js($opposite_direction); ?>';">Tegenovergestelde richting</button>
+					<button type="submit" class="ovbo-opposite" data-analytics-direction="<?php echo esc_attr($opposite_direction); ?>" onclick="this.form.ovbo_direction.value='<?php echo esc_js($opposite_direction); ?>';">Tegenovergestelde richting</button>
 				<?php endif; ?>
 			</form>
 			<?php
@@ -781,7 +781,7 @@ class Ovalino_Boot {
 
 		ob_start();
 		?>
-		<div class="ovbo-schedule">
+		<div class="ovbo-schedule" data-analytics-product="ovalino_boot" data-analytics-line-or-connection="<?php echo esc_attr($line['public_code']); ?>" data-analytics-service-ref="<?php echo esc_attr($line_ref); ?>" data-analytics-direction="<?php echo esc_attr($direction); ?>" data-analytics-service-date="<?php echo esc_attr($service_date); ?>" data-analytics-route="<?php echo esc_attr($route); ?>">
 			<div class="ovbo-line-heading">
 				<span class="ovbo-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;">Veer</span>
 				<div>
@@ -1100,35 +1100,57 @@ class Ovalino_Boot {
 			return array();
 		}
 
-		// Find the latest start date (from_date) among the active rows for this date
-		$max_from_date = '';
-		foreach ($active_rows as $row) {
-			if ($row['from_date'] > $max_from_date) {
-				$max_from_date = $row['from_date'];
-			}
-		}
-
-		// Only keep rows that belong to the dataset with this latest start date
-		if ($max_from_date !== '') {
-			$active_rows = array_values(array_filter($active_rows, function ($row) use ($max_from_date) {
-				return $row['from_date'] === $max_from_date;
-			}));
-		}
-
-		// Filter duplicates: keep only the newest version of journeys with the same departure time
+		// Deduplicate journeys across overlapping datasets:
+		// - If journey_number is present and matches, they represent the same service journey across datasets.
+		// - If two journeys share the same departure time, they are duplicates unless both have distinct, non-empty journey numbers (e.g. regular boat vs reinforcement boat).
+		// - For each duplicate group, the newest version (highest from_date) is retained.
 		$groups = array();
 		foreach ($active_rows as $row) {
 			$dep = (int) $row['departure_seconds'];
-			$groups[$dep][] = $row;
+			$j_num = isset($row['journey_number']) ? trim((string) $row['journey_number']) : '';
+			if ($j_num === '' && !empty($row['journey_ref'])) {
+				$parts = explode(':', (string) $row['journey_ref']);
+				$last = end($parts);
+				$subparts = explode('-', $last);
+				if (count($subparts) >= 2) {
+					$j_num = $subparts[count($subparts) - 2];
+				}
+			}
+			$j_norm = ctype_digit($j_num) ? (string) (int) $j_num : $j_num;
+			$row['_j_norm'] = $j_norm;
+			$row['_dep'] = $dep;
+
+			$matched_group_idx = null;
+			foreach ($groups as $idx => $group) {
+				foreach ($group as $existing) {
+					$same_num = ($j_norm !== '' && $j_norm === $existing['_j_norm']);
+					$same_dep = ($dep === $existing['_dep']);
+					$distinct_nums = ($j_norm !== '' && $existing['_j_norm'] !== '' && $j_norm !== $existing['_j_norm']);
+
+					if ($same_num || ($same_dep && !$distinct_nums)) {
+						$matched_group_idx = $idx;
+						break 2;
+					}
+				}
+			}
+
+			if ($matched_group_idx !== null) {
+				$groups[$matched_group_idx][] = $row;
+			} else {
+				$groups[] = array($row);
+			}
 		}
+
 		$active_rows = array();
-		foreach ($groups as $dep => $group) {
+		foreach ($groups as $group) {
 			if (count($group) > 1) {
 				usort($group, function ($a, $b) {
 					return strcmp($b['from_date'], $a['from_date']);
 				});
 			}
-			$active_rows[] = $group[0];
+			$selected = $group[0];
+			unset($selected['_j_norm'], $selected['_dep']);
+			$active_rows[] = $selected;
 		}
 
 		// Initialise footnote field to empty string.
@@ -1210,10 +1232,24 @@ class Ovalino_Boot {
 			// ambigue ritnummer, want dat was precies de bron van foutieve matches tussen
 			// lijnen die toevallig hetzelfde ritnummer gebruiken.
 			$journey_number = isset($journey['journey_number']) ? trim((string) $journey['journey_number']) : '';
+			if ($journey_number === '' && !empty($journey_ref)) {
+				$parts = explode(':', $journey_ref);
+				$last = end($parts);
+				$subparts = explode('-', $last);
+				if (count($subparts) >= 2) {
+					$journey_number = $subparts[count($subparts) - 2];
+				}
+			}
+
 			if ($operator !== '' && $line_planning_number !== '' && $journey_number !== '') {
-				$candidates = array($operator . ':' . $line_planning_number . ':' . $journey_number, $journey_ref);
+				$j_norm = ctype_digit($journey_number) ? strval(intval($journey_number)) : $journey_number;
+				$l_norm = ctype_digit($line_planning_number) ? strval(intval($line_planning_number)) : $line_planning_number;
+				$candidates = array($operator . ':' . $l_norm . ':' . $j_norm, $journey_ref);
+				if ($l_norm !== $line_planning_number || $j_norm !== $journey_number) {
+					$candidates[] = $operator . ':' . $line_planning_number . ':' . $journey_number;
+				}
 			} else {
-				$candidates = self::get_realtime_journey_ref_candidates($journey_ref);
+				$candidates = array($journey_ref);
 			}
 
 			foreach ($candidates as $candidate) {
@@ -1279,25 +1315,8 @@ class Ovalino_Boot {
 		if ($journey_ref === '') {
 			return array();
 		}
-
-		$candidates = array($journey_ref);
-		$last_colon_part = $journey_ref;
-		if (strpos($journey_ref, ':') !== false) {
-			$parts = explode(':', $journey_ref);
-			$last_colon_part = end($parts);
-			if ($last_colon_part !== '') {
-				$candidates[] = $last_colon_part;
-			}
-		}
-
-		if (strpos($last_colon_part, '-') !== false) {
-			$parts = array_values(array_filter(explode('-', $last_colon_part), 'strlen'));
-			if (count($parts) >= 2) {
-				$candidates[] = $parts[count($parts) - 2];
-			}
-		}
-
-		return array_values(array_unique(array_filter($candidates, 'strlen')));
+		// Uitsluitend de exacte journey_ref zelf (nooit kaal ritnummer)
+		return array($journey_ref);
 	}
 
 	private static function get_realtime_delay_map_key($journey_ref, $stop_code) {
@@ -1559,7 +1578,7 @@ class Ovalino_Boot {
 			$url = $link_map['quay'][$stop['quay_code']];
 		}
 		if ($url) {
-			return '<a href="' . esc_url($url) . '">' . esc_html($name) . '</a>';
+			return '<a class="ovbo-stop-link" data-analytics-stop="' . esc_attr($name) . '" href="' . esc_url($url) . '">' . esc_html($name) . '</a>';
 		}
 		return esc_html($name);
 	}
@@ -2025,6 +2044,64 @@ class Ovalino_Boot {
 		wp_add_inline_script(
 			'ovbo-frontend',
 			"(function(){
+				function trackEvent(name,params){
+				if(typeof window.gtag==='function'){
+					window.gtag('event',name,params);
+					return;
+				}
+				var dataLayer=window.dataLayer=window.dataLayer||[];
+				var eventData={event:name};
+				Object.keys(params||{}).forEach(function(key){eventData[key]=params[key];});
+				dataLayer.push(eventData);
+				}
+				function scheduleParams(schedule){
+					return {
+						transit_product:schedule.dataset.analyticsProduct||'',
+						line_or_connection:schedule.dataset.analyticsLineOrConnection||'',
+						service_ref:schedule.dataset.analyticsServiceRef||'',
+						direction:schedule.dataset.analyticsDirection||'',
+						service_date:schedule.dataset.analyticsServiceDate||'',
+						route:schedule.dataset.analyticsRoute||''
+					};
+				}
+				function trackScheduleViews(){
+					document.querySelectorAll('.ovbo-schedule[data-analytics-product]').forEach(function(schedule){
+						trackEvent('schedule_search',scheduleParams(schedule));
+					});
+				}
+				if(document.readyState==='loading'){
+					document.addEventListener('DOMContentLoaded',trackScheduleViews);
+				}else{
+					trackScheduleViews();
+				}
+				document.addEventListener('click',function(event){
+					var target=event.target&&event.target.closest?event.target:null;
+					if(!target){return;}
+					var directionButton=target.closest('.ovbo-opposite');
+					if(directionButton){
+						var wrapper=directionButton.closest('.ovbo-wrapper');
+						var schedule=wrapper?wrapper.querySelector('.ovbo-schedule[data-analytics-product]'):null;
+						if(schedule){
+							var params=scheduleParams(schedule);
+							params.previous_direction=params.direction;
+							params.direction=directionButton.dataset.analyticsDirection||'';
+							trackEvent('schedule_direction_change',params);
+						}
+					}
+					var stopLink=target.closest('.ovbo-stop-link');
+					if(stopLink){
+						var schedule=stopLink.closest('.ovbo-schedule[data-analytics-product]');
+						if(schedule){
+							var params=scheduleParams(schedule);
+							params.stop_name=stopLink.dataset.analyticsStop||'';
+							trackEvent('schedule_stop_click',params);
+						}
+					}
+				});
+				window.addEventListener('beforeprint',function(){
+					var schedule=document.querySelector('.ovbo-schedule[data-analytics-product]');
+					if(schedule){trackEvent('schedule_print',scheduleParams(schedule));}
+				});
 				(function(){
 					var originalParent=null;
 					var originalSibling=null;

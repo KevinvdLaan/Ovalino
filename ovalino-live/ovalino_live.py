@@ -1,17 +1,21 @@
 import asyncio
 import gzip
+import ipaddress
 import json
 import logging
 import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
 
+import ijson
+import httpx
 import zmq
 import zmq.asyncio
 import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from lxml import etree
 from pydantic import BaseModel
@@ -28,6 +32,16 @@ class GeneralConfig(BaseModel):
     listen_port: int = 8000
     data_retention_seconds: int = 7200
     snapshot_path: str = './ovalino_live_snapshot.json'
+    timetable_snapshot_path: str = './timetable_snapshot.json.gz'
+    max_timetable_compressed_bytes: int = 67108864
+    max_timetable_uncompressed_bytes: int = 134217728
+    snapshot_interval_seconds: int = 2
+
+
+class PlannerConfig(BaseModel):
+    listen_host: str = '127.0.0.1'
+    listen_port: int = 8001
+    delay_refresh_seconds: float = 2.0
 
 
 class ZeroMQConfig(BaseModel):
@@ -48,9 +62,10 @@ class Config(BaseModel):
     general: GeneralConfig
     zero_mq: ZeroMQConfig
     wordpress: WordPressConfig
+    planner: PlannerConfig = PlannerConfig()
 
 
-@dataclass
+@dataclass(slots=True)
 class DelayRecord:
     journey_ref: str
     stop_code: str
@@ -70,6 +85,8 @@ class DelayStore:
         self.snapshot_path = snapshot_path
         self._records: Dict[str, DelayRecord] = {}
         self._lock = asyncio.Lock()
+        self._version = 0
+        self._saved_version = -1
 
     @staticmethod
     def _make_key(journey_ref: str, stop_code: str) -> str:
@@ -79,42 +96,97 @@ class DelayStore:
         if not self.snapshot_path or not os.path.exists(self.snapshot_path):
             return
         try:
-            with open(self.snapshot_path, 'r', encoding='utf-8') as fh:
-                raw = json.load(fh)
-            for item in raw:
-                record = DelayRecord(**item)
-                self._records[self._make_key(record.journey_ref, record.stop_code)] = record
+            records = {}
+            with open(self.snapshot_path, 'rb') as fh:
+                events = iter(ijson.parse(fh))
+                first_event = next(events, None)
+                if first_event is None or first_event[:2] != ('', 'start_array'):
+                    raise ValueError('Realtime snapshot moet een JSON-lijst zijn')
+                for item in ijson.items(events, 'item'):
+                    if not isinstance(item, dict):
+                        continue
+                    record = DelayRecord(**item)
+                    records[self._make_key(record.journey_ref, record.stop_code)] = record
+            self._records = records
+            self._version += 1
+            self._saved_version = self._version
             logger.info('Snapshot geladen: %d records', len(self._records))
         except Exception as exc:
             logger.warning('Kon snapshot niet laden: %s', exc)
 
+    @staticmethod
+    def _write_snapshot(snapshot_path: str, records: List[DelayRecord]):
+        temp_path = None
+        try:
+            snapshot_dir = os.path.dirname(os.path.abspath(snapshot_path))
+            os.makedirs(snapshot_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=snapshot_dir,
+                prefix='.ovalino-delays-',
+                suffix='.tmp',
+                delete=False,
+            ) as fh:
+                temp_path = fh.name
+                fh.write('[')
+                for index, record in enumerate(records):
+                    if index:
+                        fh.write(',')
+                    json.dump(record.as_dict(), fh, ensure_ascii=False)
+                fh.write(']')
+            os.replace(temp_path, snapshot_path)
+            temp_path = None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
     async def save_snapshot(self):
         if not self.snapshot_path:
             return
+        async with self._lock:
+            if self._saved_version == self._version and os.path.exists(self.snapshot_path):
+                return
+            version = self._version
+            records = list(self._records.values())
         try:
-            with open(self.snapshot_path, 'w', encoding='utf-8') as fh:
-                json.dump([r.as_dict() for r in self._records.values()], fh, ensure_ascii=False, indent=2)
-            logger.info('Snapshot opgeslagen: %d records', len(self._records))
-        except Exception as exc:
+            await asyncio.to_thread(self._write_snapshot, self.snapshot_path, records)
+            async with self._lock:
+                if self._version == version:
+                    self._saved_version = version
+            logger.info('Snapshot opgeslagen: %d records', len(records))
+        except OSError as exc:
             logger.warning('Kon snapshot niet opslaan: %s', exc)
 
+    def get_record(self, journey_ref: str, stop_code: str) -> Optional[DelayRecord]:
+        return self._records.get(self._make_key(journey_ref, stop_code))
+
     async def add(self, record: DelayRecord):
+        await self.add_many([record])
+
+    async def add_many(self, records: List[DelayRecord]):
+        if not records:
+            return
         async with self._lock:
-            key = self._make_key(record.journey_ref, record.stop_code)
-            self._records[key] = record
+            for record in records:
+                key = self._make_key(record.journey_ref, record.stop_code)
+                self._records[key] = record
+            self._version += 1
 
     async def query(self, journey_ref: Optional[str] = None, stop_code: Optional[str] = None, active_only: bool = False, limit: int = 0):
         async with self._lock:
-            values = list(self._records.values())
-            if journey_ref:
-                values = [r for r in values if r.journey_ref == journey_ref]
-            if stop_code:
-                values = [r for r in values if r.stop_code == stop_code]
-            if active_only:
-                values = [r for r in values if r.delay_seconds != 0 or r.is_cancelled]
-            if limit > 0:
-                values = values[:limit]
-            return [r.as_dict() for r in values]
+            results = []
+            for record in self._records.values():
+                if journey_ref and record.journey_ref != journey_ref:
+                    continue
+                if stop_code and record.stop_code != stop_code:
+                    continue
+                if active_only and record.delay_seconds == 0 and not record.is_cancelled:
+                    continue
+                results.append(record.as_dict())
+                if limit > 0 and len(results) >= limit:
+                    break
+            return results
 
     async def cleanup_expired(self):
         async with self._lock:
@@ -134,6 +206,14 @@ class DelayStore:
                 keys_to_delete.append(key)
         for key in keys_to_delete:
             del self._records[key]
+        if keys_to_delete:
+            self._version += 1
+
+    async def snapshot(self, since: Optional[int] = None):
+        async with self._lock:
+            if since == self._version:
+                return self._version, None
+            return self._version, [record.as_dict() for record in self._records.values()]
 
 
 def load_config(path: str = DEFAULT_CONFIG_PATH) -> Config:
@@ -792,11 +872,10 @@ class ZeroMQWorker:
                 envelope = parts[0].decode('utf-8', errors='replace').strip()
                 body = parts[1] if len(parts) > 1 else b''
                 logger.debug('Received %s message: %s (%d bytes)', source, envelope, len(body))
-                records = parse_envelope(envelope, body)
+                records = await asyncio.to_thread(parse_envelope, envelope, body)
                 if records:
                     logger.info('Ontvangen %d realtime vertraging(s) uit %s via %s', len(records), envelope, source)
-                for record in records:
-                    await self.store.add(record)
+                    await self.store.add_many(records)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -815,33 +894,58 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 config: Optional[Config] = None
 store: Optional[DelayStore] = None
 worker: Optional[ZeroMQWorker] = None
+planner_client: Optional[httpx.AsyncClient] = None
+
+
+def process_memory_bytes() -> Dict[str, Optional[int]]:
+    """Return resident and peak resident memory when procfs is available."""
+    values: Dict[str, Optional[int]] = {'rss_bytes': None, 'peak_rss_bytes': None}
+    try:
+        with open('/proc/self/status', 'r', encoding='ascii') as status_file:
+            for line in status_file:
+                key, _, value = line.partition(':')
+                if key in ('VmRSS', 'VmHWM'):
+                    values[
+                        'rss_bytes' if key == 'VmRSS' else 'peak_rss_bytes'
+                    ] = int(value.strip().split()[0]) * 1024
+    except OSError:
+        pass
+    return values
 
 
 @app.on_event('startup')
 async def startup_event():
-    global config, store, worker
+    global config, store, worker, planner_client
     config = load_config()
     store = DelayStore(retention_seconds=config.general.data_retention_seconds,
                        snapshot_path=config.general.snapshot_path)
     await store.load_snapshot()
+    await store.cleanup_expired()
+    planner_client = httpx.AsyncClient()
     worker = ZeroMQWorker(config=config, store=store)
     await worker.start()
     asyncio.create_task(_background_snapshot_loop())
-    logger.info('Ovalino Live gestart')
+    logger.info('Ovalino Live realtime-service gestart')
 
 
 @app.on_event('shutdown')
 async def shutdown_event():
-    global worker, store
+    global worker, store, planner_client
     if worker:
         await worker.stop()
     if store:
         await store.save_snapshot()
+    if planner_client:
+        await planner_client.aclose()
 
 
 @app.get('/api/health')
 async def health():
-    return {'status': 'ok', 'time': datetime.now(timezone.utc).isoformat()}
+    return {
+        'status': 'ok',
+        'time': datetime.now(timezone.utc).isoformat(),
+        'memory': process_memory_bytes(),
+    }
 
 
 @app.get('/api/delays')
@@ -854,9 +958,78 @@ async def get_delays(journey_ref: Optional[str] = None, stop_code: Optional[str]
     return {'count': len(results), 'results': results}
 
 
+async def _proxy_planner_request(request: Request, path: str, timeout_seconds: float):
+    if not config or not planner_client:
+        raise HTTPException(status_code=503, detail='Planner-proxy niet geïnitialiseerd')
+    planner_url = f'http://{config.planner.listen_host}:{config.planner.listen_port}{path}'
+    headers = {}
+    authorization = request.headers.get('authorization')
+    if authorization:
+        headers['Authorization'] = authorization
+    content_type = request.headers.get('content-type')
+    if content_type:
+        headers['Content-Type'] = content_type
+    content_encoding = request.headers.get('content-encoding')
+    if content_encoding:
+        headers['Content-Encoding'] = content_encoding
+
+    try:
+        response = await planner_client.request(
+            request.method,
+            planner_url,
+            params=request.query_params,
+            headers=headers,
+            content=request.stream() if request.method == 'POST' else None,
+            timeout=httpx.Timeout(timeout_seconds, connect=1.0),
+        )
+    except httpx.RequestError as exc:
+        logger.warning('Planner niet bereikbaar op %s: %s', planner_url, exc)
+        raise HTTPException(status_code=503, detail='Planner tijdelijk niet beschikbaar')
+
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        media_type=response.headers.get('content-type', 'application/json'),
+    )
+
+
+@app.post('/api/v1/sync/timetable')
+@app.post('/api/sync/timetable')
+async def sync_timetable(request: Request):
+    return await _proxy_planner_request(request, '/api/v1/sync/timetable', 90.0)
+
+
+@app.get('/api/v1/sync/status')
+@app.get('/api/sync/status')
+async def sync_status(request: Request):
+    return await _proxy_planner_request(request, '/api/v1/sync/status', 5.0)
+
+
+@app.get('/api/v1/plan')
+@app.get('/api/plan')
+async def plan_journey_endpoint(request: Request):
+    return await _proxy_planner_request(request, '/api/v1/plan', 8.0)
+
+
+@app.get('/api/internal/delays')
+async def internal_delays(request: Request, since: Optional[int] = None):
+    if not request.client:
+        raise HTTPException(status_code=403, detail='Alleen lokale plannerverbinding toegestaan')
+    try:
+        caller = ipaddress.ip_address(request.client.host)
+    except ValueError:
+        raise HTTPException(status_code=403, detail='Alleen lokale plannerverbinding toegestaan')
+    if not caller.is_loopback:
+        raise HTTPException(status_code=403, detail='Alleen lokale plannerverbinding toegestaan')
+    if not store:
+        raise HTTPException(status_code=503, detail='Realtime-store niet geïnitialiseerd')
+    version, records = await store.snapshot(since)
+    return {'version': version, 'records': records}
+
+
 async def _background_snapshot_loop():
     while True:
-        await asyncio.sleep(30)
+        await asyncio.sleep(max(1, config.general.snapshot_interval_seconds) if config else 2)
         if store:
             await store.cleanup_expired()
             await store.save_snapshot()

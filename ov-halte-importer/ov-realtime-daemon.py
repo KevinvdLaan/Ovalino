@@ -7,7 +7,8 @@ Consumes ZeroMQ feeds from NDOVloket.nl:
   - InfoPlus DVS (Trains): tcp://pubsub.besteffort.ndovloket.nl:7664
 
 Updates `wp_ovhi_realtime_delays` in WordPress database.
-Deletes records older than 2 hours.
+Stores station-specific train compositions in `wp_ovhi_train_compositions`.
+Deletes delay records older than 2 hours and prunes older service days nightly around 04:00.
 """
 
 import sys
@@ -317,6 +318,7 @@ class DelayDatabase:
     def __init__(self, db_config):
         self.config = db_config
         self.table_name = db_config['prefix'] + 'ovhi_realtime_delays'
+        self.composition_table_name = db_config['prefix'] + 'ovhi_train_compositions'
         self.conn = None
         self.lock = threading.Lock()
         self.connected_at = 0
@@ -390,7 +392,7 @@ class DelayDatabase:
         with self.lock:
             self.ensure_connection()
             if not self.conn:
-                return
+                return False
             try:
                 cursor = self.conn.cursor()
                 sql = f"""
@@ -441,13 +443,181 @@ class DelayDatabase:
             self.ensure_connection()
             if not self.conn:
                 return
+            cursor = None
             try:
                 cursor = self.conn.cursor()
                 sql = f"DELETE FROM {self.table_name} WHERE updated_at < NOW() - INTERVAL 2 HOUR"
                 cursor.execute(sql)
-                cursor.close()
             except Exception as e:
                 print(f"[DB Error] cleanup failed: {e}")
+            finally:
+                if cursor is not None:
+                    cursor.close()
+
+    def cleanup_previous_service_data(self):
+        """Prune realtime records from service days before the current one."""
+        now = datetime.now(AMSTERDAM_TZ)
+        service_day = now.date()
+        # RIT service dates include the overnight period up to 04:59.
+        if now.hour < 5:
+            service_day -= timedelta(days=1)
+        cutoff = service_day.strftime('%Y-%m-%d')
+
+        with self.lock:
+            self.ensure_connection()
+            if not self.conn:
+                return False
+            cursor = None
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    f"DELETE FROM {self.table_name} "
+                    "WHERE service_date IS NOT NULL AND service_date < %s",
+                    (cutoff,),
+                )
+                cursor.execute(
+                    f"DELETE FROM {self.composition_table_name} WHERE service_date < %s",
+                    (cutoff,),
+                )
+                self.conn.commit()
+                print(f"[DB] Nightly cleanup completed for service dates before {cutoff}")
+                return True
+            except Exception as e:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                print(f"[DB Error] nightly cleanup failed: {e}")
+                return False
+            finally:
+                if cursor is not None:
+                    cursor.close()
+
+    def replace_train_compositions(self, service_date, train_number, station_compositions):
+        """Replace one train's station-specific composition snapshots."""
+        service_date = str(service_date or '').strip()[:10]
+        train_number = str(train_number or '').strip()
+        if not service_date or not train_number:
+            return
+
+        rows_by_station = {}
+        for station_code, snapshot in station_compositions:
+            station_code = str(station_code or '').strip().lower()
+            if not station_code:
+                continue
+            if isinstance(snapshot, dict):
+                record = {
+                    'units': snapshot.get('units', []) if isinstance(snapshot.get('units', []), list) else [],
+                    'train_type': str(snapshot.get('train_type') or '').strip(),
+                    'train_type_code': str(snapshot.get('train_type_code') or '').strip(),
+                    'line_code': str(snapshot.get('line_code') or '').strip(),
+                }
+            else:
+                # Keep compatibility with callers that still pass the old
+                # list-only composition format.
+                record = {'units': snapshot if isinstance(snapshot, list) else []}
+            rows_by_station[station_code] = json.dumps(
+                record,
+                ensure_ascii=False,
+                separators=(',', ':'),
+            )
+
+        with self.lock:
+            self.ensure_connection()
+            if not self.conn:
+                return
+
+            cursor = None
+            try:
+                if hasattr(self.conn, 'start_transaction'):
+                    self.conn.start_transaction()
+                else:
+                    self.conn.begin()
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    f"DELETE FROM {self.composition_table_name} "
+                    "WHERE service_date = %s AND train_number = %s",
+                    (service_date, train_number),
+                )
+                if rows_by_station:
+                    cursor.executemany(
+                        f"""
+                        INSERT INTO {self.composition_table_name}
+                            (service_date, train_number, station_code, composition_json, updated_at)
+                        VALUES (%s, %s, %s, %s, NOW())
+                        """,
+                        [
+                            (service_date, train_number, station_code, composition_json)
+                            for station_code, composition_json in rows_by_station.items()
+                        ],
+                    )
+                self.conn.commit()
+            except Exception as e:
+                if hasattr(self.conn, 'rollback'):
+                    self.conn.rollback()
+                print(f"[DB Error] composition update failed for train {train_number}: {e}")
+            finally:
+                if cursor is not None:
+                    cursor.close()
+
+    def upsert_train_presentation(self, service_date, train_number, station_code, train_type='', train_type_code='', line_code=''):
+        """Save station-scoped DVS presentation data without clearing RIT units."""
+        service_date = str(service_date or '').strip()[:10]
+        train_number = str(train_number or '').strip()
+        station_code = str(station_code or '').strip().lower()
+        if not service_date or not train_number or not station_code:
+            return
+
+        with self.lock:
+            self.ensure_connection()
+            if not self.conn:
+                return
+            cursor = None
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    f"SELECT composition_json FROM {self.composition_table_name} "
+                    "WHERE service_date = %s AND train_number = %s AND station_code = %s LIMIT 1",
+                    (service_date, train_number, station_code),
+                )
+                row = cursor.fetchone()
+                stored = None
+                if row:
+                    raw_json = row[0] if isinstance(row, (tuple, list)) else row.get('composition_json')
+                    try:
+                        stored = json.loads(raw_json) if raw_json else None
+                    except (TypeError, ValueError):
+                        stored = None
+                if isinstance(stored, list):
+                    snapshot = {'units': stored}
+                elif isinstance(stored, dict):
+                    snapshot = dict(stored)
+                    if not isinstance(snapshot.get('units'), list):
+                        snapshot['units'] = []
+                else:
+                    snapshot = {'units': []}
+
+                snapshot.update({
+                    'train_type': str(train_type or '').strip(),
+                    'train_type_code': str(train_type_code or '').strip(),
+                    'line_code': str(line_code or '').strip(),
+                })
+                cursor.execute(
+                    f"""
+                    INSERT INTO {self.composition_table_name}
+                        (service_date, train_number, station_code, composition_json, updated_at)
+                    VALUES (%s, %s, %s, %s, NOW())
+                    ON DUPLICATE KEY UPDATE
+                        composition_json = VALUES(composition_json),
+                        updated_at = NOW()
+                    """,
+                    (service_date, train_number, station_code, json.dumps(snapshot, ensure_ascii=False, separators=(',', ':'))),
+                )
+            except Exception as e:
+                print(f"[DB Error] train presentation update failed for train {train_number}: {e}")
+            finally:
+                if cursor is not None:
+                    cursor.close()
 
 
 class DelayNormalizer:
@@ -811,6 +981,60 @@ def find_text_any(element, tag_names):
     return ''
 
 
+def find_text_by_info_status(element, tag_name, info_status):
+    """Return a planned or actual value for repeated InfoPlus fields."""
+    for child in element.iter():
+        if strip_namespace(child.tag).lower() != tag_name.lower():
+            continue
+        if (child.attrib.get('InfoStatus') or '').lower() != info_status.lower():
+            continue
+        value = (child.text or '').strip()
+        if value:
+            return value
+    return ''
+
+
+def extract_train_material_parts(station_element):
+    """Return the ordered, displayable InfoPlus material parts for one station."""
+    parts = []
+    for source_order, element in enumerate(list(station_element)):
+        if strip_namespace(element.tag).lower() != 'materieeldeel':
+            continue
+
+        part = {
+            'id': find_text_any(element, ['MaterieelDeelID']),
+            'type': find_text_any(element, ['MaterieelDeelSoort']),
+            'number': find_text_any(element, ['MaterieelNummer']),
+            'designation': find_text_any(element, ['MaterieelDeelAanduiding']),
+            'accessible': find_text_any(element, ['MaterieelDeelToegankelijk']).upper(),
+        }
+        if not part['type'] and not part['number'] and not part['id']:
+            continue
+
+        sequence = find_text_any(element, ['MaterieelDeelVolgordeVertrek'])
+        try:
+            order = int(sequence)
+        except (TypeError, ValueError):
+            order = source_order
+        parts.append((order, source_order, part))
+
+    parts.sort(key=lambda item: (item[0], item[1]))
+    return [part for _, _, part in parts]
+
+
+def extract_train_presentation(rit_info):
+    """Read the InfoPlus train kind and optional line number from RitInfo."""
+    train_type = ''
+    train_type_code = ''
+    for element in rit_info.iter():
+        if strip_namespace(element.tag).lower() == 'treinsoort':
+            train_type = (element.text or '').strip()
+            train_type_code = str(element.attrib.get('Code') or element.attrib.get('code') or '').strip()
+            break
+    line_code = find_text_any(rit_info, ['LijnNummer']).strip()
+    return train_type, train_type_code, line_code
+
+
 def find_elements_by_names(root, tag_names):
     normalized_tags = {name.lower() for name in tag_names}
     return [el for el in root.iter() if strip_namespace(el.tag).lower() in normalized_tags]
@@ -1108,7 +1332,8 @@ class InfoPlusSubscriber(threading.Thread):
         """Process the documented RitInfo hierarchy without guessing statuses.
 
         InfoPlus identifies a service by TreinDatum + TreinNummer. Change type
-        24/38 means a separate Extra trein.  A WT=25 may occur on the complete
+        WT=24 means a separate Extra trein.  WT=38 is a station-level event.
+        A WT=25 may occur on the complete
         run or on a logical run part.  An explicit station-level <Stopt> value
         is therefore authoritative over an inherited WT=25.
         """
@@ -1119,6 +1344,8 @@ class InfoPlusSubscriber(threading.Thread):
         train_num = str(int(train_num)) if train_num.strip().isdigit() else train_num.strip()
         train_date = train_date[:10] if train_date else compute_service_date()
         route_display = find_text_any(rit_info, ['PresentatieVerkorteRouteHerkomst'])[:1000]
+        train_type, train_type_code, line_code = extract_train_presentation(rit_info)
+        compositions_by_train = {}
 
         def direct_change_types(element):
             values = []
@@ -1130,10 +1357,24 @@ class InfoPlusSubscriber(threading.Thread):
                     values.append(int(value.strip()))
             return values
 
-        def walk(element, inherited_global_types):
+        def direct_text(element, tag_name):
+            for child in list(element):
+                if strip_namespace(child.tag).lower() == tag_name.lower():
+                    value = (child.text or '').strip()
+                    if value:
+                        return value
+            return ''
+
+        def walk(element, inherited_global_types, current_train_num):
+            if strip_namespace(element.tag).lower() == 'logischeritdeel':
+                part_train_num = direct_text(element, 'LogischeRitDeelNummer')
+                if part_train_num:
+                    current_train_num = str(int(part_train_num)) if part_train_num.isdigit() else part_train_num
+
             elem_changes = direct_change_types(element)
             # Only global train-level types (WT=24 extra trein, WT=25 vervallen trein) are inherited
-            global_changes = inherited_global_types + [c for c in elem_changes if c in (24, 25, 38)]
+            # WT=38 is a station-level extra arrival, not a run-level extra train.
+            global_changes = inherited_global_types + [c for c in elem_changes if c in (24, 25)]
 
             if strip_namespace(element.tag).lower() == 'logischeritdeelstation':
                 station_code = find_text_any(element, ['StationCode'])
@@ -1157,19 +1398,33 @@ class InfoPlusSubscriber(threading.Thread):
                         delay_value = find_text_any(element, ['ExacteAankomstVertraging', 'PresentatieAankomstVertraging', 'GedempteAankomstVertraging', 'AankomstVertraging', 'Vertraging'])
                     delay_sec = parse_iso_duration(delay_value)
 
-                    # Cancellation detection according to InfoPlus specification
-                    stopt_val = find_text_any(element, ['Stopt']).strip().upper()
+                    # Cancellation detection according to InfoPlus specification.
+                    # A planned Stopt=N can describe a conditional / infrequent call
+                    # and must not be interpreted as an actual cancellation. Only an
+                    # explicit actual Stopt=N is considered as a generic stop cancellation.
+                    stopt_val = find_text_by_info_status(element, 'Stopt', 'Actueel').upper()
                     station_stops_no = stopt_val in ('N', 'NEE', 'FALSE', '0')
                     station_has_cancel = 25 in self.infoplus_cancel_codes and 25 in elem_changes
-                    # WT=25 at run level must not be projected onto every station.
-                    # Only explicit station-level Stopt/WT events cancel an event;
-                    # a missing Stopt value is unknown, not Stopt=N.
-                    arrival_cancelled = station_stops_no or station_has_cancel or (39 in self.infoplus_cancel_codes and 39 in elem_changes) or (44 in self.infoplus_cancel_codes and 44 in elem_changes)
-                    departure_cancelled = station_stops_no or station_has_cancel or (32 in self.infoplus_cancel_codes and 32 in elem_changes) or (44 in self.infoplus_cancel_codes and 44 in elem_changes)
+                    arrival_cancel_type = 39 in self.infoplus_cancel_codes and 39 in elem_changes
+                    departure_cancel_type = 32 in self.infoplus_cancel_codes and 32 in elem_changes
+                    whole_station_cancel = station_has_cancel or (44 in self.infoplus_cancel_codes and 44 in elem_changes)
+                    has_event_specific_cancel = arrival_cancel_type or departure_cancel_type
+                    # WT=32/39 identify which event is cancelled; do not let a
+                    # station-level Stopt=N turn the unaffected event into a cancellation.
+                    if has_event_specific_cancel and not whole_station_cancel:
+                        arrival_cancelled = arrival_cancel_type
+                        departure_cancelled = departure_cancel_type
+                    else:
+                        # A missing actual Stopt value is unknown, not Stopt=N.
+                        arrival_cancelled = station_stops_no or whole_station_cancel
+                        departure_cancelled = station_stops_no or whole_station_cancel
                     is_cancelled = departure_cancelled
 
-                    is_extra = any(code in global_changes for code in (24, 38)) or any(code in elem_changes for code in (24, 38))
-                    priority_changes = elem_changes + [code for code in global_changes if code in (24, 38)]
+                    # A prefixed replacement number is a separate run even when
+                    # this station event is not explicitly marked WT=24.
+                    is_replacement_train = extract_base_train_number(current_train_num) is not None
+                    is_extra = is_replacement_train or 24 in global_changes or 24 in elem_changes
+                    priority_changes = elem_changes + [code for code in global_changes if code == 24]
                     if is_cancelled and not any(code in (25, 32, 39, 44) for code in priority_changes):
                         priority_changes.append(25)
                     change_type = self.prioritized_change_type(priority_changes)
@@ -1195,7 +1450,7 @@ class InfoPlusSubscriber(threading.Thread):
                     # Track / platform detection
                     planned_spoor = None
                     actual_spoor = None
-                    arrival_platform_event = any(code in elem_changes for code in (21, 23))
+                    arrival_platform_event = (21 in elem_changes and 20 not in elem_changes) or (23 in elem_changes and 20 not in elem_changes)
                     spoor_elem_name = 'TreinAankomstSpoor' if arrival_platform_event or not departure_time else 'TreinVertrekSpoor'
                     for child in list(element):
                         c_tag = strip_namespace(child.tag).lower()
@@ -1227,20 +1482,31 @@ class InfoPlusSubscriber(threading.Thread):
                         actual_spoor = None
                         platform_changed = False
 
-                    target_train_num = train_num
+                    target_train_num = current_train_num
                     if not is_extra:
-                        base_train_num = extract_base_train_number(train_num)
+                        base_train_num = extract_base_train_number(current_train_num)
                         if base_train_num:
                             target_train_num = base_train_num
+
+                    compositions_by_train.setdefault(target_train_num, [])
+                    material_parts = extract_train_material_parts(element)
+                    compositions_by_train[target_train_num].append((station_code, {
+                        'units': material_parts,
+                        'train_type': train_type,
+                        'train_type_code': train_type_code,
+                        'line_code': line_code,
+                    }))
 
                     self.normalizer.buffer_entry(target_train_num, station_code, delay_sec, is_cancelled, exp_time, service_date=train_date, change_type=change_type, is_extra_train=is_extra, arrival_cancelled=arrival_cancelled, departure_cancelled=departure_cancelled, planned_platform=planned_spoor, actual_platform=actual_spoor, platform_changed=platform_changed, infoplus_structured=True, route_display=route_display)
                 return
             for child in list(element):
-                walk(child, global_changes)
+                walk(child, global_changes, current_train_num)
 
         # Preserve change types declared at RitInfo, LogischeRit and
         # LogischeRitDeel level for every station below that level.
-        walk(rit_info, [])
+        walk(rit_info, [], train_num)
+        for composition_train_number, station_compositions in compositions_by_train.items():
+            self.db.replace_train_compositions(train_date, composition_train_number, station_compositions)
 
     def process_dvs(self, dvs):
         """Process DVS messages strictly scoping station code to RitStation."""
@@ -1270,8 +1536,13 @@ class InfoPlusSubscriber(threading.Thread):
             if train_num.isdigit():
                 train_num = str(int(train_num))
 
-            status_text = find_text_any(trein, ['WijzigingType', 'RitStatus', 'RitStopStatus', 'InfoStatus']).upper().strip()
+            train_type, train_type_code, line_code = extract_train_presentation(trein)
+
+            status_text = find_text_any(trein, ['WijzigingType']).upper().strip()
+            if not status_text:
+                status_text = find_text_any(trein, ['RitStatus', 'RitStopStatus']).upper().strip()
             change_code = int(status_text) if status_text.isdigit() else 0
+            is_extra_train = change_code == 24 or extract_base_train_number(train_num) is not None
             arrival_cancelled = change_code in self.infoplus_cancel_codes and change_code in (25, 39, 44)
             departure_cancelled = change_code in self.infoplus_cancel_codes and change_code in (25, 32, 44)
             is_cancelled = departure_cancelled
@@ -1294,6 +1565,19 @@ class InfoPlusSubscriber(threading.Thread):
             time_raw = dep_time_raw if dep_time_raw else arr_time_raw
             is_actual_time = bool(actual_dep_time) if dep_time_raw else bool(actual_arr_time)
             expected_time = parse_and_format_datetime(time_raw, 0 if is_actual_time else delay_seconds)
+            service_date = find_text_any(trein, ['RitDatum', 'TreinDatum', 'Treindatum'])[:10]
+            if not service_date:
+                service_date = compute_service_date(expected_time)
+
+            if train_type or train_type_code or line_code:
+                self.db.upsert_train_presentation(
+                    service_date,
+                    train_num,
+                    station_code,
+                    train_type,
+                    train_type_code,
+                    line_code,
+                )
 
             if expected_time:
                 try:
@@ -1337,7 +1621,7 @@ class InfoPlusSubscriber(threading.Thread):
             if actual_spoor and planned_spoor and actual_spoor.lower() != planned_spoor.lower():
                 platform_changed = True
 
-            self.normalizer.buffer_entry(train_num, station_code, delay_seconds, is_cancelled, expected_time, change_type=change_code, arrival_cancelled=arrival_cancelled, departure_cancelled=departure_cancelled, planned_platform=planned_spoor, actual_platform=actual_spoor, platform_changed=platform_changed, infoplus_structured=True)
+            self.normalizer.buffer_entry(train_num, station_code, delay_seconds, is_cancelled, expected_time, change_type=change_code, is_extra_train=is_extra_train, arrival_cancelled=arrival_cancelled, departure_cancelled=departure_cancelled, planned_platform=planned_spoor, actual_platform=actual_spoor, platform_changed=platform_changed, infoplus_structured=True)
 
 
 def main():
@@ -1379,9 +1663,16 @@ def main():
     print("[Daemon] Listening for bus and train realtime updates...")
 
     try:
+        startup_time = datetime.now(AMSTERDAM_TZ)
+        # If the daemon starts later in the day, wait for the next 04:00 run.
+        last_nightly_cleanup_date = startup_time.date() if startup_time.hour >= 4 else None
         while True:
             time.sleep(300) # Run cleanup every 5 minutes
             db.cleanup_old_records()
+            now = datetime.now(AMSTERDAM_TZ)
+            if now.hour >= 4 and last_nightly_cleanup_date != now.date():
+                if db.cleanup_previous_service_data():
+                    last_nightly_cleanup_date = now.date()
     except KeyboardInterrupt:
         print("\n[Daemon] Stopping...")
 

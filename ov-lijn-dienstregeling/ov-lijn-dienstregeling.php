@@ -2,7 +2,7 @@
 /**
  * Plugin Name: OV Lijn Dienstregeling
  * Description: Toon een busboekje per lijn op basis van de data uit OV Halte Importer.
- * Version: 1.2.4
+ * Version: 1.2.6
  * Author: Kevin van der Laan
  * License: GPL-2.0-or-later
  * Requires Plugins: ov-halte-importer
@@ -13,8 +13,9 @@ if (!defined('ABSPATH')) {
 }
 
 class OV_Lijn_Dienstregeling {
-	const VERSION = '1.2.4';
+	const VERSION = '1.2.6';
 	const OPTION_HIDDEN_LINES = 'ovld_hidden_lines';
+	const OPTION_LINE_TYPES = 'ovld_line_types';
 	const NONCE_ACTION = 'ovld_save_settings';
 	const FRONTEND_STYLE = 'ovld-frontend';
 	const FALLBACK_COLOR = '#861121';
@@ -26,6 +27,7 @@ class OV_Lijn_Dienstregeling {
 		add_shortcode('ov_lijn_dienstregeling', array(__CLASS__, 'render_shortcode'));
 		add_action('admin_notices', array(__CLASS__, 'dependency_notice'));
 		add_action('admin_enqueue_scripts', array(__CLASS__, 'admin_enqueue_assets'));
+		add_action('admin_init', array(__CLASS__, 'maybe_cleanup_legacy_db_transients'));
 	}
 
 	public static function admin_enqueue_assets($hook) {
@@ -87,6 +89,8 @@ class OV_Lijn_Dienstregeling {
 
 		$lines = self::get_lines(true);
 		$hidden = self::get_hidden_lines();
+		$line_types = self::get_line_types();
+		$bus_types = self::get_bus_types();
 		?>
 		<div class="wrap">
 			<h1>OV Lijn Dienstregeling</h1>
@@ -125,14 +129,15 @@ class OV_Lijn_Dienstregeling {
 					<hr />
 				<?php endif; ?>
 
-				<h2>Lijnen verbergen</h2>
-				<p>Vink lijnen aan die je niet wilt tonen in de frontend-dropdown.</p>
-				<table class="widefat striped" style="max-width: 900px; margin-bottom: 20px;">
+				<h2>Lijnen instellen</h2>
+				<p>Kies per lijn een bussoort en vink lijnen aan die je niet in de frontend-dropdown wilt tonen.</p>
+				<table class="widefat striped" style="max-width: 1100px; margin-bottom: 20px;">
 					<thead>
 						<tr>
 							<th scope="col">Verbergen</th>
 							<th scope="col">Lijn</th>
 							<th scope="col">Naam</th>
+							<th scope="col">Bussoort</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -141,6 +146,16 @@ class OV_Lijn_Dienstregeling {
 								<td><input type="checkbox" name="hidden_lines[]" value="<?php echo esc_attr($line['line_ref']); ?>" <?php checked(in_array($line['line_ref'], $hidden, true)); ?> /></td>
 								<td><strong><?php echo esc_html($line['public_code']); ?></strong></td>
 								<td><?php echo esc_html($line['line_name']); ?></td>
+								<td>
+									<select name="line_types[<?php echo esc_attr($line['line_ref']); ?>]" aria-label="Bussoort voor lijn <?php echo esc_attr($line['public_code']); ?>">
+										<option value="">Geen bussoort</option>
+										<?php foreach ($bus_types as $bus_type) : ?>
+											<option value="<?php echo esc_attr($bus_type); ?>" <?php selected(isset($line_types[$line['line_ref']]) ? $line_types[$line['line_ref']] : '', $bus_type); ?>>
+												<?php echo esc_html($bus_type); ?>
+											</option>
+										<?php endforeach; ?>
+									</select>
+								</td>
 							</tr>
 						<?php endforeach; ?>
 					</tbody>
@@ -286,6 +301,19 @@ class OV_Lijn_Dienstregeling {
 		$hidden = array_values(array_unique(array_filter(array_map('sanitize_text_field', $hidden))));
 		update_option(self::OPTION_HIDDEN_LINES, $hidden, false);
 
+		$submitted_line_types = isset($_POST['line_types']) && is_array($_POST['line_types']) ? wp_unslash($_POST['line_types']) : array();
+		$valid_line_refs = wp_list_pluck(self::get_lines(true), 'line_ref');
+		$valid_bus_types = self::get_bus_types();
+		$sanitized_line_types = array();
+		foreach ($submitted_line_types as $line_ref => $bus_type) {
+			$line_ref = sanitize_text_field($line_ref);
+			$bus_type = sanitize_text_field($bus_type);
+			if (in_array($line_ref, $valid_line_refs, true) && in_array($bus_type, $valid_bus_types, true)) {
+				$sanitized_line_types[$line_ref] = $bus_type;
+			}
+		}
+		update_option(self::OPTION_LINE_TYPES, $sanitized_line_types, false);
+
 		$logos = isset($_POST['operator_logos']) && is_array($_POST['operator_logos']) ? wp_unslash($_POST['operator_logos']) : array();
 		$sanitized_logos = array();
 		foreach ($logos as $op => $url) {
@@ -300,6 +328,40 @@ class OV_Lijn_Dienstregeling {
 	private static function get_hidden_lines() {
 		$hidden = get_option(self::OPTION_HIDDEN_LINES, array());
 		return is_array($hidden) ? array_values(array_filter($hidden)) : array();
+	}
+
+	private static function get_bus_types() {
+		return array(
+			'Stadsbus',
+			'Q-link',
+			'Qliner',
+			'Snelbus',
+			'Schoolbus',
+			'Buurtbus',
+			'BuurtRRReis',
+			'FlexRRReis',
+			'SnelRRReis',
+			'Nachtbus',
+			'ReserveerRRReis',
+			'Belbus',
+			'Cityline',
+		);
+	}
+
+	private static function get_line_types() {
+		$line_types = get_option(self::OPTION_LINE_TYPES, array());
+		if (!is_array($line_types)) {
+			return array();
+		}
+
+		return array_filter($line_types, function ($bus_type) {
+			return in_array($bus_type, self::get_bus_types(), true);
+		});
+	}
+
+	private static function get_line_type($line_ref) {
+		$line_types = self::get_line_types();
+		return isset($line_types[$line_ref]) ? $line_types[$line_ref] : '';
 	}
 
 	private static function get_valid_date_range($journeys) {
@@ -556,7 +618,7 @@ class OV_Lijn_Dienstregeling {
 				<?php endif; ?>
 				<button type="submit">Zoeken</button>
 				<?php if ($selected_line && $selected_variant && $has_opposite_direction) : ?>
-					<button type="submit" class="ovld-opposite" onclick="this.form.ovld_direction.value='<?php echo esc_js($opposite_direction); ?>';">Tegenovergestelde richting</button>
+					<button type="submit" class="ovld-opposite" data-analytics-direction="<?php echo esc_attr($opposite_direction); ?>" onclick="this.form.ovld_direction.value='<?php echo esc_js($opposite_direction); ?>';">Tegenovergestelde richting</button>
 				<?php endif; ?>
 			</form>
 			<?php
@@ -603,6 +665,19 @@ class OV_Lijn_Dienstregeling {
 	private static function get_variants($line_ref, $direction) {
 		global $wpdb;
 
+		$current_service_date = self::get_current_service_date();
+		$import_info = get_option('ovhi_import_info', array());
+		$cache_key = 'ovld_variants_v1_' . md5(implode('|', array(
+			$line_ref,
+			$direction,
+			$current_service_date,
+			isset($import_info['imported_at']) ? $import_info['imported_at'] : '',
+		)));
+		$cached_variants = self::cache_get($cache_key);
+		if (is_array($cached_variants)) {
+			return $cached_variants;
+		}
+
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				"
@@ -620,6 +695,7 @@ class OV_Lijn_Dienstregeling {
 			ARRAY_A
 		);
 		if (empty($rows)) {
+			self::cache_set($cache_key, array(), 30 * MINUTE_IN_SECONDS);
 			return array();
 		}
 
@@ -630,10 +706,10 @@ class OV_Lijn_Dienstregeling {
 			$max = $max === null || $row['to_date'] > $max ? $row['to_date'] : $max;
 		}
 		if (!$min || !$max) {
+			self::cache_set($cache_key, array(), 30 * MINUTE_IN_SECONDS);
 			return array();
 		}
 
-		$current_service_date = self::get_current_service_date();
 		$start = new DateTimeImmutable($min . ' 00:00:00');
 		$end = new DateTimeImmutable($max . ' 00:00:00');
 		if ($start->diff($end)->days > 180) {
@@ -669,6 +745,7 @@ class OV_Lijn_Dienstregeling {
 			return strcmp($a['date'], $b['date']);
 		});
 
+		self::cache_set($cache_key, $variants, 30 * MINUTE_IN_SECONDS);
 		return $variants;
 	}
 
@@ -770,6 +847,7 @@ class OV_Lijn_Dienstregeling {
 		$scroll_time = $current_group === $selected_group ? (string) self::service_day_order_seconds($current_seconds) : '';
 
 		$line_ref_val = isset($line['line_ref']) ? $line['line_ref'] : '';
+		$line_type = self::get_line_type($line_ref_val);
 		$logo_url = '';
 		$parts = explode(':', $line_ref_val);
 		if (count($parts) > 1) {
@@ -782,9 +860,12 @@ class OV_Lijn_Dienstregeling {
 
 		ob_start();
 		?>
-		<div class="ovld-schedule">
+		<div class="ovld-schedule" data-analytics-product="ov_lijn_dienstregeling" data-analytics-line-or-connection="<?php echo esc_attr($line['public_code']); ?>" data-analytics-service-ref="<?php echo esc_attr($line_ref); ?>" data-analytics-direction="<?php echo esc_attr($direction); ?>" data-analytics-service-date="<?php echo esc_attr($service_date); ?>" data-analytics-route="<?php echo esc_attr($route); ?>">
 			<div class="ovld-line-heading">
-				<span class="ovld-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html($line['public_code']); ?></span>
+				<div class="ovld-line-badge-stack">
+					<span class="ovld-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html($line['public_code']); ?></span>
+					<?php if ($line_type) : ?><span class="ovld-line-type"><?php echo esc_html($line_type); ?></span><?php endif; ?>
+				</div>
 				<div>
 					<div class="ovld-route"><?php echo esc_html($route); ?></div>
 					<div class="ovld-variant"><?php echo esc_html($variant_label); ?></div>
@@ -868,6 +949,7 @@ class OV_Lijn_Dienstregeling {
 		}
 
 		$line_ref_val = isset($line['line_ref']) ? $line['line_ref'] : '';
+		$line_type = self::get_line_type($line_ref_val);
 		$logo_url = '';
 		$parts = explode(':', $line_ref_val);
 		if (count($parts) > 1) {
@@ -887,7 +969,10 @@ class OV_Lijn_Dienstregeling {
 			<?php foreach ($chunks as $chunk_index => $chunk_journeys) : ?>
 				<div class="ovld-print-chunk">
 					<div class="ovld-line-heading">
-						<span class="ovld-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html($line['public_code']); ?></span>
+						<div class="ovld-line-badge-stack">
+							<span class="ovld-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html($line['public_code']); ?></span>
+							<?php if ($line_type) : ?><span class="ovld-line-type"><?php echo esc_html($line_type); ?></span><?php endif; ?>
+						</div>
 						<div>
 							<div class="ovld-route"><?php echo esc_html($route); ?></div>
 							<div class="ovld-variant"><?php echo esc_html($line['name']); ?> · <?php echo esc_html($variant_label); ?> (Deel <?php echo ($chunk_index + 1) . '/' . $total_chunks; ?>)</div>
@@ -954,6 +1039,7 @@ class OV_Lijn_Dienstregeling {
 			return '';
 		}
 
+		$line_type = self::get_line_type(isset($line['line_ref']) ? $line['line_ref'] : '');
 		ob_start();
 		?>
 		<div class="ovld-mobile-cards" aria-label="Compacte mobiele dienstregeling">
@@ -1003,7 +1089,10 @@ class OV_Lijn_Dienstregeling {
 				?>
 				<div class="ovld-mobile-card" role="button" tabindex="0" data-ovld-departure-card="<?php echo esc_attr((string) $departure_seconds); ?>" aria-label="Toon alle haltes van de rit met vertrek <?php echo esc_attr($departure_time); ?>">
 					<div class="ovld-mobile-card-head">
-						<span class="ovld-mobile-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html($line['public_code']); ?></span>
+						<span class="ovld-mobile-line-badge-stack">
+							<span class="ovld-mobile-badge" style="background-color: <?php echo esc_attr($background); ?>; color: <?php echo esc_attr($text_color); ?>;"><?php echo esc_html($line['public_code']); ?></span>
+							<?php if ($line_type) : ?><span class="ovld-line-type"><?php echo esc_html($line_type); ?></span><?php endif; ?>
+						</span>
 						<span class="ovld-mobile-card-trip">Vertrek <?php echo esc_html($departure_time); ?> naar <?php echo esc_html($destination_name); ?></span>
 						<span class="ovld-mobile-card-action">Alle haltes</span>
 					</div>
@@ -1579,7 +1668,7 @@ class OV_Lijn_Dienstregeling {
 			$url = $link_map['quay'][$stop['quay_code']];
 		}
 		if ($url) {
-			return '<a href="' . esc_url($url) . '">' . esc_html($name) . '</a>';
+			return '<a class="ovld-stop-link" data-analytics-stop="' . esc_attr($name) . '" href="' . esc_url($url) . '">' . esc_html($name) . '</a>';
 		}
 		return esc_html($name);
 	}
@@ -1883,6 +1972,8 @@ class OV_Lijn_Dienstregeling {
 			.ovld-quick-date.is-active{background:#861121;color:#fff;}
 			.ovld-quick-date.is-disabled{opacity:.38;cursor:not-allowed;text-decoration:none;}
 			.ovld-line-heading{display:flex;gap:12px;align-items:center;margin:0 0 18px;}
+			.ovld-line-badge-stack{display:flex;flex-direction:column;align-items:center;gap:4px;flex:0 0 auto;}
+			.ovld-line-type{font-family:circularstd-bold,sans-serif;font-size:10px;line-height:1.15;color:#861121;text-align:center;white-space:nowrap;}
 			.ovld-meta-container{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:6px;}
 			.ovld-operator-logo{max-width:40px;max-height:40px;width:auto;height:auto;object-fit:contain;}
 			.ovld-print{padding:0 14px;height:38px;border:0;border-radius:999px;background:#fff;color:#861121;font-family:circularstd-bold,sans-serif;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(0,0,0,.08);border:1px solid rgba(134,17,33,.15);}.ovld-print:hover{background:rgba(134,17,33,.05);}
@@ -1911,6 +2002,8 @@ class OV_Lijn_Dienstregeling {
 			.ovld-mobile-card:focus{outline:2px solid rgba(134,17,33,.35);outline-offset:2px;}
 			.ovld-mobile-card.ovld-current-trip{border-color:rgba(134,17,33,.38);background:rgba(134,17,33,.045);}
 			.ovld-mobile-card-head{display:flex;align-items:center;gap:9px;margin:0 0 8px;font-family:circularstd-bold,sans-serif;font-size:14px;color:#861121;}
+			.ovld-mobile-line-badge-stack{display:flex;flex-direction:column;align-items:center;gap:3px;flex:0 0 auto;}
+			.ovld-mobile-line-badge-stack .ovld-line-type{font-size:9px;}
 			.ovld-mobile-card-trip{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 			.ovld-mobile-card-action{margin-left:auto;font-size:11px;line-height:1;color:#861121;opacity:.72;}
 			.ovld-mobile-badge{width:30px;height:30px;min-width:30px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-family:circularstd-bold,sans-serif;font-size:13px;line-height:1;}
@@ -2020,7 +2113,7 @@ class OV_Lijn_Dienstregeling {
 					padding: 0 6px !important;
 					font-weight: bold !important;
 					font-size: 14px !important;
-					margin-right: 12px !important;
+					margin-right: 0 !important;
 					-webkit-print-color-adjust: exact !important;
 					print-color-adjust: exact !important;
 				}
@@ -2045,6 +2138,64 @@ class OV_Lijn_Dienstregeling {
 		wp_add_inline_script(
 			'ovld-frontend',
 			"(function(){
+				function trackEvent(name,params){
+				if(typeof window.gtag==='function'){
+					window.gtag('event',name,params);
+					return;
+				}
+				var dataLayer=window.dataLayer=window.dataLayer||[];
+				var eventData={event:name};
+				Object.keys(params||{}).forEach(function(key){eventData[key]=params[key];});
+				dataLayer.push(eventData);
+				}
+				function scheduleParams(schedule){
+					return {
+						transit_product:schedule.dataset.analyticsProduct||'',
+						line_or_connection:schedule.dataset.analyticsLineOrConnection||'',
+						service_ref:schedule.dataset.analyticsServiceRef||'',
+						direction:schedule.dataset.analyticsDirection||'',
+						service_date:schedule.dataset.analyticsServiceDate||'',
+						route:schedule.dataset.analyticsRoute||''
+					};
+				}
+				function trackScheduleViews(){
+					document.querySelectorAll('.ovld-schedule[data-analytics-product]').forEach(function(schedule){
+						trackEvent('schedule_search',scheduleParams(schedule));
+					});
+				}
+				if(document.readyState==='loading'){
+					document.addEventListener('DOMContentLoaded',trackScheduleViews);
+				}else{
+					trackScheduleViews();
+				}
+				document.addEventListener('click',function(event){
+					var target=event.target&&event.target.closest?event.target:null;
+					if(!target){return;}
+					var directionButton=target.closest('.ovld-opposite');
+					if(directionButton){
+						var wrapper=directionButton.closest('.ovld-wrapper');
+						var schedule=wrapper?wrapper.querySelector('.ovld-schedule[data-analytics-product]'):null;
+						if(schedule){
+							var params=scheduleParams(schedule);
+							params.previous_direction=params.direction;
+							params.direction=directionButton.dataset.analyticsDirection||'';
+							trackEvent('schedule_direction_change',params);
+						}
+					}
+					var stopLink=target.closest('.ovld-stop-link');
+					if(stopLink){
+						var schedule=stopLink.closest('.ovld-schedule[data-analytics-product]');
+						if(schedule){
+							var params=scheduleParams(schedule);
+							params.stop_name=stopLink.dataset.analyticsStop||'';
+							trackEvent('schedule_stop_click',params);
+						}
+					}
+				});
+				window.addEventListener('beforeprint',function(){
+					var schedule=document.querySelector('.ovld-schedule[data-analytics-product]');
+					if(schedule){trackEvent('schedule_print',scheduleParams(schedule));}
+				});
 				(function(){
 					var originalParent=null;
 					var originalSibling=null;
@@ -2211,6 +2362,161 @@ class OV_Lijn_Dienstregeling {
 				document.querySelectorAll('.ovld-table-shell').forEach(init);
 			})();"
 		);
+	}
+
+	/**
+	 * Ruim oude ovld-transients uit wp_options in kleine batches op.
+	 */
+	public static function maybe_cleanup_legacy_db_transients() {
+		if (get_option('ovld_legacy_transients_cleaned_v1') === '1') {
+			return;
+		}
+		global $wpdb;
+		$like_val = $wpdb->esc_like('_transient_ovld_') . '%';
+		$like_timeout = $wpdb->esc_like('_transient_timeout_ovld_') . '%';
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s LIMIT 1000",
+				$like_val,
+				$like_timeout
+			)
+		);
+		if ($deleted === 0) {
+			update_option('ovld_legacy_transients_cleaned_v1', '1', false);
+		}
+	}
+
+	private static function get_cache_dir() {
+		static $resolved = null;
+		if ($resolved !== null) {
+			return $resolved;
+		}
+		$candidates = array();
+		if (defined('WP_CONTENT_DIR')) {
+			$candidates[] = rtrim(WP_CONTENT_DIR, '/\\') . '/cache/ovalino/ovld';
+		}
+		if (function_exists('get_temp_dir')) {
+			$candidates[] = rtrim(get_temp_dir(), '/\\') . '/ovalino-cache/ovld';
+		}
+		foreach ($candidates as $dir) {
+			if (!is_dir($dir)) {
+				wp_mkdir_p($dir);
+			}
+			if (is_dir($dir) && is_writable($dir)) {
+				$parent = dirname($dir);
+				if (is_dir($parent) && is_writable($parent)) {
+					if (!file_exists($parent . '/.htaccess')) {
+						@file_put_contents($parent . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+					}
+					if (!file_exists($parent . '/index.php')) {
+						@file_put_contents($parent . '/index.php', "<?php\n// Silence is golden.\n");
+					}
+				}
+				if (!file_exists($dir . '/index.php')) {
+					@file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n");
+				}
+				$resolved = $dir;
+				return $resolved;
+			}
+		}
+		$resolved = '';
+		return $resolved;
+	}
+
+	private static function cache_get($key) {
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_get($key, 'ovalino_ovld');
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		if (!is_file($file)) {
+			return false;
+		}
+		$raw = @file_get_contents($file);
+		if (!is_string($raw) || $raw === '') {
+			return false;
+		}
+		$payload = json_decode($raw, true);
+		if (!is_array($payload) || !array_key_exists('expires', $payload) || !array_key_exists('data', $payload)) {
+			@unlink($file);
+			return false;
+		}
+		$expires = (int) $payload['expires'];
+		if ($expires > 0 && $expires < time()) {
+			@unlink($file);
+			return false;
+		}
+		return $payload['data'];
+	}
+
+	private static function cache_set($key, $value, $ttl) {
+		$ttl = max(1, (int) $ttl);
+		if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+			return wp_cache_set($key, $value, 'ovalino_ovld', $ttl);
+		}
+		$dir = self::get_cache_dir();
+		if ($dir === '') {
+			return false;
+		}
+		$flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+		$json = wp_json_encode(
+			array(
+				'expires' => time() + $ttl,
+				'data' => $value,
+			),
+			$flags
+		);
+		if (!is_string($json) || $json === '') {
+			return false;
+		}
+		$file = $dir . '/' . md5((string) $key) . '.json';
+		$tmp = $file . '.' . uniqid('', true) . '.tmp';
+		$ok = (@file_put_contents($tmp, $json, LOCK_EX) !== false);
+		if ($ok) {
+			if (!@rename($tmp, $file)) {
+				@unlink($tmp);
+				$ok = (@file_put_contents($file, $json, LOCK_EX) !== false);
+			}
+		} else {
+			@unlink($tmp);
+		}
+		self::maybe_gc_cache_dir($dir);
+		return $ok;
+	}
+
+	private static function maybe_gc_cache_dir($dir) {
+		$marker = $dir . '/.gc_last';
+		$now = time();
+		if (is_file($marker) && ($now - (int) @filemtime($marker)) < 300) {
+			return;
+		}
+		@touch($marker);
+		$files = @glob($dir . '/*.json');
+		if (!is_array($files)) {
+			return;
+		}
+		foreach ($files as $file) {
+			$fh = @fopen($file, 'rb');
+			if (!$fh) {
+				continue;
+			}
+			$head = @fread($fh, 48);
+			@fclose($fh);
+			if (is_string($head) && preg_match('/^\{"expires":(\d+)/', $head, $matches)) {
+				$expires = (int) $matches[1];
+				if ($expires > 0 && $expires < $now) {
+					@unlink($file);
+				}
+			} else {
+				$mtime = @filemtime($file);
+				if ($mtime && ($now - $mtime) > DAY_IN_SECONDS) {
+					@unlink($file);
+				}
+			}
+		}
 	}
 }
 

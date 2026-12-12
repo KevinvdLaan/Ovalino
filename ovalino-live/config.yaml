@@ -2,7 +2,12 @@ general:
   listen_host: 0.0.0.0
   listen_port: 8000
   data_retention_seconds: 900
-  snapshot_path: ./ovalino_live_snapshot.json
+  snapshot_path: /var/lib/ovalino-live/ovalino_live_snapshot.json
+  timetable_snapshot_path: /var/lib/ovalino-live/timetable_snapshot.json.gz
+  timetable_database_path: /var/lib/ovalino-live/timetable_snapshot.sqlite3
+  max_timetable_compressed_bytes: 67108864
+  max_timetable_uncompressed_bytes: 134217728
+  snapshot_interval_seconds: 2
 
 zero_mq:
   # Voor busdata gebruiken we alleen Qbuzz en EBS op poort 7817.
@@ -12,7 +17,9 @@ zero_mq:
     - /GOVI/KV8passtimes/QBUZZ
     - /GOVI/KV8passtimes/EBS
   infoplus_subscriptions:
-    - /RIG/InfoPlus
+    - /RIG/InfoPlusDASInterface4
+    - /RIG/InfoPlusDVSInterface4
+    - /RIG/InfoPlusRITInterface5
 
 wordpress:
   enabled: false
@@ -21,3 +28,8 @@ wordpress:
   push_url: ''
   push_token: ''
   timeout_seconds: 10
+
+planner:
+  listen_host: 127.0.0.1
+  listen_port: 8001
+  delay_refresh_seconds: 2

@@ -6,6 +6,27 @@
 var map = null;
 var popupOpen = false;
 var markerStore = {}; 
+var loadedStops = [];
+var routeLayer = L.layerGroup();
+var routeRenderer = null;
+var routeFeatureLayers = [];
+var routeRequestId = 0;
+var stopRequestId = 0;
+var routeCoverage = null;
+var pendingRouteCoverage = null;
+var pendingRouteRender = null;
+var pendingStopsRender = null;
+var activeRoutePopup = null;
+var connectionColors = {};
+var nextColorIndexes = {};
+var departureCache = {};
+var trainRouteCache = {};
+var trainRouteCacheOrder = [];
+var trainRouteCacheLimit = 256;
+var facilityFilters = {
+    wheelchairAccessible: false,
+    bicycleParking: false
+};
 
 var clusters = L.markerClusterGroup({
     maxClusterRadius: 60,
@@ -78,7 +99,13 @@ function initMap() {
         return;
     }
 
-    map = L.map(mapContainer).setView([config.centerLat, config.centerLon], config.defaultZoom || 9);
+    map = L.map(mapContainer);
+    if (Array.isArray(config.defaultBounds) && config.defaultBounds.length === 2 && !config.hasCustomView && mapContainer.clientWidth > 0 && mapContainer.clientHeight > 0) {
+        map.fitBounds(config.defaultBounds, { padding: [16, 16] });
+    } else {
+        map.setView([config.centerLat, config.centerLon], config.defaultZoom || 8);
+    }
+    routeRenderer = L.canvas({ padding: 0.5 });
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         attribution: '© OpenStreetMap contributors | <a href="https://www.ovnieuwsuitgroningen.nl/ovalino" target="_blank">Ovalino</a>',
@@ -86,9 +113,23 @@ function initMap() {
     }).addTo(map);
 
     clusters.addTo(map);
+    routeLayer.addTo(map);
+    createFacilityFilterControl().addTo(map);
 
-    map.on('popupopen', function () { popupOpen = true; });
-    map.on('popupclose', function () { popupOpen = false; });
+    map.on('popupopen', function(event) {
+        popupOpen = true;
+        var source = event.popup && event.popup._source;
+        if (source && source.ovrpStop) {
+            loadStopDepartures(source.ovrpStop, event.popup);
+        }
+    });
+    map.on('popupclose', function(event) {
+        popupOpen = false;
+        if (activeRoutePopup && event.popup === activeRoutePopup) {
+            activeRoutePopup = null;
+        }
+        setTimeout(flushPendingMapRenders, 0);
+    });
 
     var loadDebounceTimer = null;
     var lastBoundsStr = '';
@@ -101,6 +142,7 @@ function initMap() {
             if (boundsStr === lastBoundsStr) return;
             lastBoundsStr = boundsStr;
             loadStops(bounds);
+            loadRoutes(bounds);
         }, 250);
     }
 
@@ -155,7 +197,36 @@ function initMap() {
     }
 }
 
+function createFacilityFilterControl() {
+    return new (L.Control.extend({
+        options: {
+            position: 'topright'
+        },
+        onAdd: function() {
+            var container = L.DomUtil.create('div', 'ovrp-facility-filter leaflet-bar leaflet-control');
+            container.innerHTML = '<strong class="ovrp-facility-filter-title">Haltes filteren</strong>' +
+                '<label><input type="checkbox" data-filter="wheelchairAccessible"> Rolstoeltoegankelijk</label>' +
+                '<label><input type="checkbox" data-filter="bicycleParking"> Fietsparkeren aanwezig</label>';
+
+            L.DomEvent.disableClickPropagation(container);
+            L.DomEvent.disableScrollPropagation(container);
+            L.DomEvent.on(container, 'change', function(event) {
+                var filter = event.target.getAttribute('data-filter');
+                if (!filter || !Object.prototype.hasOwnProperty.call(facilityFilters, filter)) {
+                    return;
+                }
+
+                facilityFilters[filter] = event.target.checked;
+                renderStops(loadedStops);
+            });
+
+            return container;
+        }
+    }))();
+}
+
 function loadStops(bounds) {
+    var requestId = ++stopRequestId;
     var params = new URLSearchParams({
         action: 'ovrp_get_stops',
         north: bounds.getNorth(),
@@ -168,14 +239,501 @@ function loadStops(bounds) {
     fetch(ajaxUrl + '?' + params.toString())
         .then(function(res) { return res.json(); })
         .then(function(response) {
+            if (requestId !== stopRequestId) {
+                return;
+            }
             if (response.success && Array.isArray(response.data)) {
-                renderStops(response.data);
+                if (popupOpen) {
+                    pendingStopsRender = response.data;
+                } else {
+                    renderStops(response.data);
+                }
             }
         })
-        .catch(function(err) { console.error('Error fetching stops:', err); });
+        .catch(function(err) {
+            if (requestId === stopRequestId) {
+                console.error('Error fetching stops:', err);
+            }
+        });
+}
+
+function loadStopDepartures(stop, popup) {
+    if (stop.departures_loaded || stop.departures_loading) {
+        return;
+    }
+
+    var cacheKey = stop.type + '|' + stop.code;
+    var cached = departureCache[cacheKey];
+    if (cached && Date.now() - cached.timestamp < 30000) {
+        stop.departures = cached.departures;
+        stop.departures_loaded = true;
+        popup.setContent(createPopupContent(stop));
+        return;
+    }
+
+    stop.departures_loading = true;
+    popup.setContent(createPopupContent(stop));
+    var params = new URLSearchParams({
+        action: 'ovrp_get_departures',
+        stop_type: stop.type,
+        stop_code: stop.code
+    });
+
+    fetch(ajaxUrl + '?' + params.toString())
+        .then(function(res) {
+            if (!res.ok) {
+                throw new Error('HTTP ' + res.status);
+            }
+            return res.json();
+        })
+        .then(function(response) {
+            if (!response.success || !Array.isArray(response.data)) {
+                throw new Error('Invalid departure response');
+            }
+            stop.departures = response.data;
+            stop.departures_loaded = true;
+            stop.departures_loading = false;
+            departureCache[cacheKey] = {
+                departures: response.data,
+                timestamp: Date.now()
+            };
+            if (popup._source && popup._source.isPopupOpen()) {
+                popup.setContent(createPopupContent(stop));
+            }
+        })
+        .catch(function(err) {
+            stop.departures_loading = false;
+            stop.departures_error = true;
+            console.error('Error fetching stop departures:', err);
+            if (popup._source && popup._source.isPopupOpen()) {
+                popup.setContent(createPopupContent(stop));
+            }
+        });
+}
+
+function loadRoutes(bounds) {
+    var visibleBounds = getBoundsValues(bounds);
+    if (boundsContain(routeCoverage, visibleBounds)) {
+        if (pendingRouteCoverage && !boundsContain(pendingRouteCoverage, visibleBounds)) {
+            routeRequestId++;
+            pendingRouteCoverage = null;
+            pendingRouteRender = null;
+        }
+        return;
+    }
+    if (boundsContain(pendingRouteCoverage, visibleBounds)) {
+        return;
+    }
+
+    var requestBounds = getPaddedRouteBounds(visibleBounds);
+    var requestId = ++routeRequestId;
+    pendingRouteCoverage = requestBounds;
+    pendingRouteRender = null;
+    var params = new URLSearchParams(Object.assign({
+        action: 'ovrp_get_routes'
+    }, requestBounds));
+
+    fetch(ajaxUrl + '?' + params.toString())
+        .then(function(res) {
+            if (!res.ok) {
+                throw new Error('HTTP ' + res.status);
+            }
+            return res.json();
+        })
+        .then(function(response) {
+            if (requestId !== routeRequestId) {
+                return;
+            }
+            if (!response.success || !response.data || !Array.isArray(response.data.routes) ||
+                !Array.isArray(response.data.trainDirections) || typeof response.data.trainRouteContext !== 'string') {
+                throw new Error('Invalid route response');
+            }
+            commitRouteRender(response.data.routes, requestBounds, requestId);
+            loadTrainRoutes(response.data.trainDirections, requestBounds, requestId, response.data.trainRouteContext);
+        })
+        .catch(function(err) {
+            if (requestId === routeRequestId) {
+                pendingRouteCoverage = null;
+                console.error('Error fetching route geometry:', err);
+            }
+        });
+}
+
+function getBoundsValues(bounds) {
+    return {
+        north: bounds.getNorth(),
+        south: bounds.getSouth(),
+        east: bounds.getEast(),
+        west: bounds.getWest()
+    };
+}
+
+function getPaddedRouteBounds(bounds) {
+    var paddingRatio = 0.15;
+    var latitudePadding = (bounds.north - bounds.south) * paddingRatio;
+    var longitudePadding = (bounds.east - bounds.west) * paddingRatio;
+    return {
+        north: Math.min(90, bounds.north + latitudePadding),
+        south: Math.max(-90, bounds.south - latitudePadding),
+        east: Math.min(180, bounds.east + longitudePadding),
+        west: Math.max(-180, bounds.west - longitudePadding)
+    };
+}
+
+function boundsContain(outer, inner) {
+    return !!outer && outer.north >= inner.north && outer.south <= inner.south &&
+        outer.east >= inner.east && outer.west <= inner.west;
+}
+
+function commitRouteRender(routes, coverage, requestId) {
+    if (requestId !== routeRequestId) {
+        return;
+    }
+    if (popupOpen) {
+        pendingRouteRender = {
+            routes: routes,
+            coverage: coverage,
+            requestId: requestId,
+            append: false
+        };
+        return;
+    }
+
+    if (!boundsContain(coverage, getBoundsValues(map.getBounds()))) {
+        pendingRouteCoverage = null;
+        loadRoutes(map.getBounds());
+        return;
+    }
+
+    renderRoutes(routes);
+    routeCoverage = coverage;
+}
+
+function appendTrainRouteRender(routes, coverage, requestId) {
+    if (requestId !== routeRequestId) {
+        return;
+    }
+    if (popupOpen) {
+        queueRouteRender(routes, coverage, requestId, true);
+        return;
+    }
+    renderRoutes(routes, true);
+}
+
+function queueRouteRender(routes, coverage, requestId, append) {
+    if (pendingRouteRender && pendingRouteRender.requestId === requestId) {
+        pendingRouteRender.routes = pendingRouteRender.routes.concat(routes);
+        pendingRouteRender.append = pendingRouteRender.append && append;
+        return;
+    }
+    pendingRouteRender = {
+        routes: routes,
+        coverage: coverage,
+        requestId: requestId,
+        append: append
+    };
+}
+
+function flushPendingMapRenders() {
+    if (popupOpen) {
+        return;
+    }
+    if (pendingStopsRender) {
+        var stops = pendingStopsRender;
+        pendingStopsRender = null;
+        renderStops(stops);
+    }
+    if (!pendingRouteRender) {
+        return;
+    }
+
+    var pending = pendingRouteRender;
+    pendingRouteRender = null;
+    if (pending.requestId !== routeRequestId) {
+        return;
+    }
+    if (!boundsContain(pending.coverage, getBoundsValues(map.getBounds()))) {
+        pendingRouteCoverage = null;
+        loadRoutes(map.getBounds());
+        return;
+    }
+
+    renderRoutes(pending.routes, pending.append);
+    routeCoverage = pending.coverage;
+}
+
+function loadTrainRoutes(directions, boundsParams, requestId, routeContext) {
+    var nextDirection = 0;
+    var concurrency = Math.min(4, directions.length);
+    var workers = [];
+
+    directions.slice().sort().forEach(function(direction) {
+        getConnectionColor({ transportMode: 'train', ref: direction });
+    });
+
+    function fetchNextRoute() {
+        if (requestId !== routeRequestId || nextDirection >= directions.length) {
+            return Promise.resolve();
+        }
+        if (popupOpen) {
+            return new Promise(function(resolve) {
+                map.once('popupclose', function() {
+                    setTimeout(function() {
+                        fetchNextRoute().then(resolve);
+                    }, 0);
+                });
+            });
+        }
+
+        var direction = directions[nextDirection++];
+        var cacheKey = routeContext + '|' + direction;
+        if (Object.prototype.hasOwnProperty.call(trainRouteCache, cacheKey)) {
+            appendTrainRouteRender(trainRouteCache[cacheKey], boundsParams, requestId);
+            return Promise.resolve().then(fetchNextRoute);
+        }
+        var params = new URLSearchParams(Object.assign({
+            action: 'ovrp_get_train_route',
+            direction_ref: direction
+        }, boundsParams));
+
+        return fetch(ajaxUrl + '?' + params.toString())
+            .then(function(res) {
+                if (!res.ok) {
+                    throw new Error('HTTP ' + res.status);
+                }
+                return res.json();
+            })
+            .then(function(response) {
+                if (requestId !== routeRequestId) {
+                    return;
+                }
+                if (!response.success || !Array.isArray(response.data)) {
+                    throw new Error('Invalid train route response for ' + direction);
+                }
+                cacheTrainRoute(cacheKey, response.data);
+                appendTrainRouteRender(response.data, boundsParams, requestId);
+            })
+            .catch(function(err) {
+                if (requestId === routeRequestId) {
+                    console.error('Error fetching train route ' + direction + ':', err);
+                }
+            })
+            .then(fetchNextRoute);
+    }
+
+    for (var i = 0; i < concurrency; i++) {
+        workers.push(fetchNextRoute());
+    }
+    return Promise.all(workers).then(function() {
+        if (requestId === routeRequestId && pendingRouteCoverage === boundsParams) {
+            pendingRouteCoverage = null;
+        }
+    });
+}
+
+function cacheTrainRoute(key, routes) {
+    var existingIndex = trainRouteCacheOrder.indexOf(key);
+    if (existingIndex !== -1) {
+        trainRouteCacheOrder.splice(existingIndex, 1);
+    }
+    trainRouteCache[key] = routes;
+    trainRouteCacheOrder.push(key);
+    while (trainRouteCacheOrder.length > trainRouteCacheLimit) {
+        delete trainRouteCache[trainRouteCacheOrder.shift()];
+    }
+}
+
+function renderRoutes(routes, append) {
+    if (!append) {
+        routeLayer.clearLayers();
+        routeFeatureLayers = [];
+    }
+
+    routes.forEach(function(route) {
+        var connections = Array.isArray(route.connections) ? route.connections : [];
+        var paths = Array.isArray(route.coordinates) ? route.coordinates : [];
+        if (!connections.length) {
+            return;
+        }
+
+        var connection = connections[0];
+        var color = getConnectionColor(connection);
+        paths.forEach(function(path) {
+            if (!Array.isArray(path) || path.length < 2) {
+                return;
+            }
+            var line = L.polyline(path, {
+                color: color,
+                weight: 5,
+                opacity: 0.82,
+                smoothFactor: 2,
+                renderer: routeRenderer,
+                bubblingMouseEvents: false
+            });
+            line.on('click', function(event) {
+                openRoutePopup(event.latlng, connections);
+            });
+            routeLayer.addLayer(line);
+            routeFeatureLayers.push({ layer: line, connections: connections });
+        });
+    });
+}
+
+function getConnectionColor(connection) {
+    var mode = connection.transportMode || 'bus';
+    var key = mode + '|' + (connection.ref || connection.name || '');
+    if (mode !== 'train' && isHexColor(connection.colour)) {
+        return connection.colour.charAt(0) === '#' ? connection.colour : '#' + connection.colour;
+    }
+    if (connectionColors[key]) {
+        return connectionColors[key];
+    }
+
+    var colorIndex = nextColorIndexes[mode] || 0;
+    nextColorIndexes[mode] = colorIndex + 1;
+    var hue = (colorIndex * 137.508) % 360;
+    connectionColors[key] = 'hsl(' + hue.toFixed(1) + ', 84%, 39%)';
+    return connectionColors[key];
+}
+
+function isHexColor(value) {
+    return typeof value === 'string' && /^#?(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value.trim());
+}
+
+function openRoutePopup(latlng, clickedConnections) {
+    var connectionsByKey = {};
+    clickedConnections.forEach(function(connection) {
+        var key = getRoutePopupConnectionKey(connection);
+        if (!Object.prototype.hasOwnProperty.call(connectionsByKey, key)) {
+            connectionsByKey[key] = connection;
+        }
+    });
+    routeFeatureLayers.forEach(function(feature) {
+        if (distanceToPolylinePixels(feature.layer, latlng) > 10) {
+            return;
+        }
+        feature.connections.forEach(function(connection) {
+            var key = getRoutePopupConnectionKey(connection);
+            if (!Object.prototype.hasOwnProperty.call(connectionsByKey, key)) {
+                connectionsByKey[key] = connection;
+            }
+        });
+    });
+    var connections = Object.keys(connectionsByKey).map(function(key) {
+        return connectionsByKey[key];
+    }).sort(function(a, b) {
+        return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
+    });
+    function renderConnection(connection) {
+        var mode = connection.transportMode || 'bus';
+        var color = getConnectionColor(connection);
+        var url = connection.scheduleUrl || '';
+        if (!url && mode !== 'train') {
+            var isBoat = mode === 'water';
+            var baseUrl = isBoat
+                ? (config.boatScheduleUrl || (scheduleBaseUrl + 'veerdienstregeling/'))
+                : (config.lineScheduleUrl || (scheduleBaseUrl + 'dienstregeling/'));
+            var separator = baseUrl.indexOf('?') !== -1 ? '&' : '?';
+            var prefix = isBoat ? 'ovbo' : 'ovld';
+            url = baseUrl + separator + prefix + '_direction=' + encodeURIComponent(connection.direction || 'outbound') +
+                '&' + prefix + '_line=' + encodeURIComponent(connection.ref || '') +
+                '&' + prefix + '_variant=' + encodeURIComponent(getServiceDate());
+        }
+        if (!url) {
+            return '';
+        }
+
+        var name = escapeHtml(connection.name || '');
+        var textColor = mode !== 'train' && isHexColor(connection.textColour)
+            ? (connection.textColour.charAt(0) === '#' ? connection.textColour : '#' + connection.textColour)
+            : '#fff';
+        var badge = '<span style="display:inline-block;margin:3px 5px 3px 0;padding:4px 9px;border-radius:999px;font-size:12px;font-weight:700;background-color:' +
+            escapeHtml(color) + ';color:' + escapeHtml(textColor) + ';text-align:center;">' + name + '</span>';
+        return '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer" data-analytics-event="map_line_click" data-analytics-stop="" data-analytics-line-or-connection="' +
+            escapeAttribute(connection.name || '') + '" data-analytics-service-ref="' + escapeAttribute(connection.ref || '') +
+            '" data-analytics-direction="' + escapeAttribute(connection.direction || '') +
+            '" data-analytics-transport-mode="' + escapeAttribute(mode) + '" style="text-decoration:none;">' + badge + '</a>';
+    }
+
+    var lines = connections.filter(function(connection) {
+        return connection.transportMode !== 'train';
+    });
+    var trains = connections.filter(function(connection) {
+        return connection.transportMode === 'train';
+    });
+    var sections = [];
+    if (lines.length) {
+        sections.push('<strong style="color:#861121;font-size:14px;display:block;margin-bottom:6px;">Lijnen op deze locatie:</strong>' +
+            '<div>' + lines.map(renderConnection).filter(Boolean).join('') + '</div>');
+    }
+    if (trains.length) {
+        sections.push('<strong style="color:#861121;font-size:14px;display:block;margin:8px 0 6px;">Treinen op deze locatie:</strong>' +
+            '<div>' + trains.map(renderConnection).filter(Boolean).join('') + '</div>');
+    }
+    var choices = sections.join('');
+
+    if (!choices) {
+        return;
+    }
+    var content = '<div style="font-size:14px;min-width:220px;font-family:\'circularstd-bold\',sans-serif;">' +
+        choices + '</div>';
+    if (!activeRoutePopup) {
+        activeRoutePopup = L.popup({ maxWidth: 360 });
+    }
+    activeRoutePopup.setLatLng(latlng).setContent(content);
+    if (map.hasLayer(activeRoutePopup)) {
+        activeRoutePopup.update();
+    } else {
+        activeRoutePopup.openOn(map);
+    }
+}
+
+function getRoutePopupConnectionKey(connection) {
+    var mode = connection.transportMode || 'bus';
+    return mode === 'train'
+        ? getTrainConnectionKey(connection)
+        : [mode, connection.ref || connection.name || ''].join('|');
+}
+
+function getTrainConnectionKey(connection) {
+    var endpoints = [
+        String(connection.departure || '').trim().toLowerCase(),
+        String(connection.destination || '').trim().toLowerCase()
+    ].filter(Boolean);
+    var service = String(connection.lineCode || connection.trainType || connection.badge || '').trim().toLowerCase();
+    if (endpoints.length === 2 && service) {
+        endpoints.sort();
+        return ['train', service, endpoints[0], endpoints[1]].join('|');
+    }
+    return ['train', connection.ref || connection.name || ''].join('|');
+}
+
+function distanceToPolylinePixels(line, latlng) {
+    var points = line.getLatLngs().map(function(point) {
+        return map.latLngToLayerPoint(point);
+    });
+    var target = map.latLngToLayerPoint(latlng);
+    var minimum = Infinity;
+    for (var i = 1; i < points.length; i++) {
+        var start = points[i - 1];
+        var end = points[i];
+        var dx = end.x - start.x;
+        var dy = end.y - start.y;
+        var lengthSquared = dx * dx + dy * dy;
+        var ratio = lengthSquared === 0
+            ? 0
+            : Math.max(0, Math.min(1, ((target.x - start.x) * dx + (target.y - start.y) * dy) / lengthSquared));
+        var nearestX = start.x + ratio * dx;
+        var nearestY = start.y + ratio * dy;
+        var distanceX = target.x - nearestX;
+        var distanceY = target.y - nearestY;
+        minimum = Math.min(minimum, Math.sqrt(distanceX * distanceX + distanceY * distanceY));
+    }
+    return minimum;
 }
 
 function renderStops(stops) {
+    loadedStops = stops;
     var currentZoom = map.getZoom();
     var newMarkerStore = {};
     var toAdd = [];
@@ -183,6 +741,13 @@ function renderStops(stops) {
     var hiddenBoatLines = window.ovrepMapConfig.hiddenBoatLines || [];
 
     stops.forEach(function(stop) {
+        if (facilityFilters.wheelchairAccessible && stop.wheelchair_accessible !== true) {
+            return;
+        }
+        if (facilityFilters.bicycleParking && stop.has_bicycle_parking !== true) {
+            return;
+        }
+
         var hasVisibleLine = false;
         if (stop.lines && stop.lines.length > 0) {
             for (var i = 0; i < stop.lines.length; i++) {
@@ -209,11 +774,13 @@ function renderStops(stops) {
         var key = stop.type + '_' + stop.code;
         if (markerStore[key]) {
             markerStore[key].bindPopup(createPopupContent(stop));
+            markerStore[key].ovrpStop = stop;
             newMarkerStore[key] = markerStore[key];
             delete markerStore[key];
         } else {
             var marker = (currentZoom >= 13 && stop.type !== 'train') ? createDetailedMarker(stop) : createSimpleMarker(stop);
             if (marker) {
+                marker.ovrpStop = stop;
                 newMarkerStore[key] = marker;
                 toAdd.push(marker);
             }
@@ -377,7 +944,7 @@ function createPopupContent(stop) {
                 }
             }
 
-            return '<a href="' + escapeHtml(url) + '" target="_blank" style="text-decoration:none;">' +
+            return '<a href="' + escapeHtml(url) + '" target="_blank" data-analytics-event="map_line_click" data-analytics-stop="' + escapeAttribute(stop.name) + '" data-analytics-line-or-connection="' + escapeAttribute(line.name || '') + '" data-analytics-service-ref="' + escapeAttribute(ref) + '" data-analytics-direction="' + escapeAttribute(direction) + '" data-analytics-transport-mode="' + escapeAttribute(line.transportMode || stop.type || '') + '" style="text-decoration:none;">' +
                 '<span style="display:inline-block;margin:0 4px 4px 0;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;background-color:' + escapeHtml(bg) + ';color:' + escapeHtml(finalFg) + ';min-width:28px;text-align:center;">' + label + '</span></a>';
         }).join('')
         : '';
@@ -394,7 +961,7 @@ function createPopupContent(stop) {
         }
         var delay = Number(dep.delay_seconds || 0);
         if (delay === 0) {
-            return time;
+            return dep.expected_time ? escapeHtml(dep.expected_time) : time;
         }
         var minutes = Math.ceil(Math.abs(delay) / 60);
         var sign = delay > 0 ? '+' : '-';
@@ -405,8 +972,47 @@ function createPopupContent(stop) {
     if (stop.departures && stop.departures.length > 0) {
         var depItems = stop.departures.map(function(dep) {
             var lineLabel = escapeHtml(dep.line || '');
+            var lineType = dep.lineRef && config.lineTypes ? config.lineTypes[dep.lineRef] : '';
             var destLabel = escapeHtml(dep.destination || '');
             var timeLabel = formatDepartureTime(dep);
+            var departureLine = null;
+            (stop.lines || []).some(function(line) {
+                if (line.lineRef && line.lineRef === dep.lineRef) {
+                    departureLine = line;
+                    return true;
+                }
+                return false;
+            });
+            var bg = (departureLine && departureLine.colour ? departureLine.colour : '').trim();
+            if (bg === '') {
+                bg = '#861121';
+            } else if (bg.indexOf('#') !== 0) {
+                bg = '#' + bg;
+            }
+            var fg = (departureLine && departureLine.textColour ? departureLine.textColour : '').trim();
+            if (fg === '') {
+                fg = '#ffffff';
+            } else if (fg.indexOf('#') !== 0) {
+                fg = '#' + fg;
+            }
+            var finalFg = fg;
+            if (fg.toLowerCase() === '#ffffff' || fg.toLowerCase() === '#fff') {
+                if (bg.length === 7) {
+                    var c = bg.substring(1);
+                    var r = parseInt(c.substring(0, 2), 16) || 0;
+                    var g = parseInt(c.substring(2, 4), 16) || 0;
+                    var b = parseInt(c.substring(4, 6), 16) || 0;
+                    var brightness = (r * 299 + g * 587 + b * 114) / 1000;
+                    if (brightness > 150) {
+                        finalFg = '#000000';
+                    }
+                }
+            }
+            var lineBadge = '<span style="display:inline-block;margin:0 4px 0 0;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;background-color:' + escapeHtml(bg) + ';color:' + escapeHtml(finalFg) + ';min-width:28px;text-align:center;">' +
+                lineLabel + (lineType ? ' ' + escapeHtml(lineType) : '') + '</span>';
+            var extraLabel = dep.is_extra_train
+                ? ' <span style="color:#003082;font-weight:700;">(extra trein ' + escapeHtml(dep.train_number || '') + ')</span>'
+                : (dep.is_realtime_added_stop ? ' <span style="color:#003082;font-weight:700;">(extra stop)</span>' : '');
             var url = '';
 
             if (stop.type === 'bus' && dep.lineRef && dep.transport_mode !== 'water') {
@@ -419,26 +1025,31 @@ function createPopupContent(stop) {
                 var boatBaseUrl = config.boatScheduleUrl || (scheduleBaseUrl + 'veerdienstregeling/');
                 var sepBoat = boatBaseUrl.indexOf('?') !== -1 ? '&' : '?';
                 url = boatBaseUrl + sepBoat + 'ovbo_direction=' + encodeURIComponent(direction) + '&ovbo_line=' + encodeURIComponent(dep.lineRef) + '&ovbo_variant=' + serviceDate;
-            } else if (stop.type === 'train' && dep.direction) {
-                var trainBaseUrl = config.trainScheduleUrl || (scheduleBaseUrl + 'treindienstregeling/');
-                var sepTrain = trainBaseUrl.indexOf('?') !== -1 ? '&' : '?';
-                url = trainBaseUrl + sepTrain + 'direction=' + encodeURIComponent(dep.direction) + '&ovtd_direction=' + encodeURIComponent(dep.direction) + '&ovtd_variant=' + serviceDate;
+            } else if (stop.type === 'train' && dep.schedule_url) {
+                url = dep.schedule_url;
             }
 
             if (url) {
-                return '<div style="margin-top:2px;"><a href="' + escapeHtml(url) + '" target="_blank" style="color:inherit;text-decoration:none;font-size:12px;line-height:1.4;">- ' + lineLabel + ' → ' + destLabel + ' <span style="font-weight:bold;">' + timeLabel + '</span></a></div>';
+                var tripNumber = dep.journey_number || dep.train_number || '';
+                return '<div style="margin-top:2px;"><a href="' + escapeHtml(url) + '" target="_blank" data-analytics-event="map_departure_click" data-analytics-stop="' + escapeAttribute(stop.name) + '" data-analytics-line-or-connection="' + escapeAttribute(dep.line || '') + '" data-analytics-service-ref="' + escapeAttribute(dep.lineRef || '') + '" data-analytics-destination="' + escapeAttribute(dep.destination || '') + '" data-analytics-direction="' + escapeAttribute(dep.direction || '') + '" data-analytics-transport-mode="' + escapeAttribute(dep.transport_mode || stop.type || '') + '" data-analytics-trip-number="' + escapeAttribute(tripNumber) + '" data-analytics-departure-time="' + escapeAttribute(dep.time || '') + '" style="color:inherit;text-decoration:none;font-size:12px;line-height:1.4;">' + lineBadge + '→ ' + destLabel + ' <span style="font-weight:bold;">' + timeLabel + '</span>' + extraLabel + '</a></div>';
             }
-            return '<div style="margin-top:2px;font-size:12px;line-height:1.4;">- ' + lineLabel + ' → ' + destLabel + ' <span style="font-weight:bold;">' + timeLabel + '</span></div>';
+            return '<div style="margin-top:2px;font-size:12px;line-height:1.4;">' + lineBadge + '→ ' + destLabel + ' <span style="font-weight:bold;">' + timeLabel + '</span>' + extraLabel + '</div>';
         }).join('');
 
         if (depItems) {
             departuresHtml = '<div style="margin-top:12px;font-size:12px;line-height:1.4;"><strong>Volgende geplande ritten:</strong><div style="margin-top:4px;">' + depItems + '</div></div>';
         }
+    } else if (stop.departures_loading) {
+        departuresHtml = '<div style="margin-top:12px;font-size:12px;line-height:1.4;">Vertrektijden laden…</div>';
+    } else if (stop.departures_error) {
+        departuresHtml = '<div style="margin-top:12px;font-size:12px;line-height:1.4;">Vertrektijden konden niet worden geladen.</div>';
+    } else if (stop.departures_loaded) {
+        departuresHtml = '<div style="margin-top:12px;font-size:12px;line-height:1.4;">Geen vertrekken gevonden in de komende twee uur.</div>';
     }
 
     var departuresUrlHtml = '';
     if (stop.departures_url) {
-        departuresUrlHtml = '<div style="margin-top:12px;"><a href="' + escapeHtml(stop.departures_url) + '" target="_blank" style="color:#861121;text-decoration:underline;font-weight:bold;font-size:12px;font-family:\'circularstd-bold\', sans-serif;">Actuele vertrektijden</a></div>';
+        departuresUrlHtml = '<div style="margin-top:12px;"><a href="' + escapeHtml(stop.departures_url) + '" target="_blank" data-analytics-event="actual_departures_click" data-analytics-stop="' + escapeAttribute(stop.name) + '" style="color:#861121;text-decoration:underline;font-weight:bold;font-size:12px;font-family:\'circularstd-bold\', sans-serif;">Actuele vertrektijden</a></div>';
     }
 
     return '<div style="font-size:14px;min-width:220px;font-family:\'circularstd-bold\', sans-serif;">' +
@@ -458,6 +1069,49 @@ function escapeHtml(text) {
     return div.innerHTML;
 }
 
+function escapeAttribute(text) {
+    return escapeHtml(String(text || '')).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+document.addEventListener('click', function(event) {
+    var target = event.target && event.target.closest ? event.target : null;
+    var link = target ? target.closest('[data-analytics-event]') : null;
+    if (!link) {
+        return;
+    }
+
+    var eventName = link.dataset.analyticsEvent;
+    var params = {
+        transit_product: 'ovalino_map',
+        stop_name: link.dataset.analyticsStop || ''
+    };
+
+    if (eventName === 'map_line_click' || eventName === 'map_departure_click') {
+        params.line_or_connection = link.dataset.analyticsLineOrConnection || '';
+        params.service_ref = link.dataset.analyticsServiceRef || '';
+        params.direction = link.dataset.analyticsDirection || '';
+        params.transport_mode = link.dataset.analyticsTransportMode || '';
+    }
+    if (eventName === 'map_departure_click') {
+        params.destination = link.dataset.analyticsDestination || '';
+        params.trip_number = link.dataset.analyticsTripNumber || '';
+        params.departure_time = link.dataset.analyticsDepartureTime || '';
+        params.service_date = getServiceDate();
+    }
+
+    if (typeof window.gtag === 'function') {
+        window.gtag('event', eventName, params);
+        return;
+    }
+
+    var dataLayer = window.dataLayer = window.dataLayer || [];
+    var eventData = { event: eventName };
+    Object.keys(params).forEach(function(key) {
+        eventData[key] = params[key];
+    });
+    dataLayer.push(eventData);
+});
+
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initMap);
 } else {
@@ -467,7 +1121,16 @@ if (document.readyState === 'loading') {
 window.ovrepMap = {
     getMap: function() { return map; },
     loadStops: loadStops,
-    refresh: function() { return map && map.invalidateSize() && map.getBounds() && loadStops(map.getBounds()); }
+    loadRoutes: loadRoutes,
+    refresh: function() {
+        if (!map) {
+            return false;
+        }
+        map.invalidateSize();
+        loadStops(map.getBounds());
+        loadRoutes(map.getBounds());
+        return true;
+    }
 };
 
 })();
